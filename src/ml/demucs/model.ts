@@ -433,17 +433,17 @@ type ModelOptions = Omit<LoadModelOptions, 'url' | 'sha256' | 'bytes'>;
  * Any built-in model's bytes (M3b): from Cache Storage, else downloaded with Range resume, part files keyed by its
  * SHA-256, checked and cached (the cache key holds the SHA-256, so models never collide). Throws DemucsModelError.
  */
-export function loadModel(model: FetchableModel, options: ModelOptions = {}): Promise<Uint8Array> {
+export async function loadModel(model: FetchableModel, options: ModelOptions = {}): Promise<Uint8Array> {
   return loadDemucsModel({ ...options, ...pinnedModel(model) });
 }
 
-/** Whether the model is cached and intact. */
-export function isModelAvailable(model: FetchableModel, options: Pick<LoadModelOptions, 'cacheStorage'> = {}): Promise<boolean> {
-  return isModelCached({ ...options, ...pinnedModel(model) });
+/** Whether the model is cached and intact (false for a model with no URL). */
+export async function isModelAvailable(model: FetchableModel, options: Pick<LoadModelOptions, 'cacheStorage'> = {}): Promise<boolean> {
+  return model.url ? isModelCached({ ...options, ...pinnedModel(model) }) : false;
 }
 
 /** A file the user downloaded by hand for a built-in model: checked against its size and SHA-256, then cached. */
-export function loadModelFromFile(model: FetchableModel, file: Blob, options: Pick<LoadModelOptions, 'cacheStorage'> = {}): Promise<Uint8Array> {
+export async function loadModelFromFile(model: FetchableModel, file: Blob, options: Pick<LoadModelOptions, 'cacheStorage'> = {}): Promise<Uint8Array> {
   return modelFromFile(file, { ...options, ...pinnedModel(model) });
 }
 

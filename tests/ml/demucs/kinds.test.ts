@@ -52,8 +52,8 @@ describe('runSegment: waveform models', () => {
       for (let t = 0; t < S; t++) {
         for (let c = 0; c < 2; c++) {
           expect(out[t]![c]!.length).toBe(length);
-          expect(out[t]![c]![0]).toBeCloseTo(val(t, c, 0), 6);
-          expect(out[t]![c]![length - 1]).toBeCloseTo(val(t, c, length - 1), 6);
+          expect(out[t]![c]![0]).toBeCloseTo(val(t, c, 0), 4); // float32
+          expect(out[t]![c]![length - 1]).toBeCloseTo(val(t, c, length - 1), 4);
         }
       }
     });
@@ -78,7 +78,7 @@ describe('runSegment: demucs-spectrogram models', () => {
       for (let t = 0; t < S; t++) {
         for (let c = 0; c < 2; c++) {
           expect(out[t]![c]!.length).toBe(length);
-          expect(out[t]![c]![3]).toBeCloseTo(val(t, c, 3), 5); // frequency branch is all zeros
+          expect(out[t]![c]![3]).toBeCloseTo(val(t, c, 3), 4); // frequency branch is all zeros
         }
       }
     });

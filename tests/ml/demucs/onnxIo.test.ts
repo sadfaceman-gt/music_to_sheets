@@ -9,13 +9,13 @@ import { readOnnxIo } from '../../../src/ml/demucs/onnxIo.ts';
 // ---- a tiny protobuf writer, enough for ModelProto ----
 function varint(n: number): number[] {
   const out: number[] = [];
-  let v = n < 0 ? 2 ** 64 + n : n;
+  let v = BigInt.asUintN(64, BigInt(n));
   do {
-    let b = v % 128;
-    v = Math.floor(v / 128);
-    if (v > 0) b |= 0x80;
+    let b = Number(v & 127n);
+    v >>= 7n;
+    if (v > 0n) b |= 0x80;
     out.push(b);
-  } while (v > 0);
+  } while (v > 0n);
   return out;
 }
 const tag = (field: number, wire: number): number[] => varint(field * 8 + wire);

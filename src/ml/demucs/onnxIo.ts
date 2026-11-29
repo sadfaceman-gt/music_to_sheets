@@ -15,16 +15,25 @@ type Dim = number | string | null;
 class Reader {
   pos: number;
   readonly end: number;
-  constructor(
-    readonly buf: Uint8Array,
-    start = 0,
-    end = buf.length,
-  ) {
+  readonly buf: Uint8Array;
+  constructor(buf: Uint8Array, start = 0, end = buf.length) {
+    this.buf = buf;
     this.pos = start;
     this.end = end;
   }
   get done(): boolean {
     return this.pos >= this.end;
+  }
+  /** A varint as a signed int64 (exact, via BigInt; for dims, which may be negative). */
+  int64(): number {
+    let result = 0n;
+    for (let i = 0n; i < 10n; i++) {
+      if (this.pos >= this.end) throw new Error('ONNX: truncated varint');
+      const b = this.buf[this.pos++]!;
+      result |= BigInt(b & 0x7f) << (7n * i);
+      if ((b & 0x80) === 0) return Number(BigInt.asIntN(64, result));
+    }
+    throw new Error('ONNX: varint too long');
   }
   varint(): number {
     let result = 0;
@@ -75,16 +84,11 @@ function fields(r: Reader, fn: (field: number, wire: number, r: Reader) => boole
   }
 }
 
-/** A signed int64 varint as a number (dims are small; negative ones come back as -1-ish values). */
-function int64(v: number): number {
-  return v >= 2 ** 63 ? v - 2 ** 64 : v;
-}
-
 function readDim(r: Reader): Dim {
   let dim: Dim = null;
   fields(r, (f, w, rr) => {
     if (f === 1 && w === 0) {
-      dim = int64(rr.varint());
+      dim = rr.int64();
       return true;
     }
     if (f === 2 && w === 2) {
