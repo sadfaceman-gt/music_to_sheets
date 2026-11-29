@@ -82,7 +82,7 @@ export const STEM_DISPLAY_ORDER: readonly string[] = ['vocals', 'drums', 'bass',
 /** A stem's starting role: by name (Design 4), else 'harmony'. */
 export function defaultRole(stem: string): StemRole {
   const byName: Record<string, StemRole> = { vocals: 'lead', drums: 'drums', bass: 'bass', other: 'harmony', guitar: 'harmony', piano: 'harmony' }; // facts-ok: stem names and roles, not game instruments
-  const r = byName[stem];
+  const r = Object.prototype.hasOwnProperty.call(byName, stem) ? byName[stem] : undefined;
   return r && (STEM_ROLES as readonly string[]).includes(r) ? r : 'harmony';
 }
 
@@ -94,26 +94,59 @@ export function displayOrder(stems: readonly string[]): string[] {
 
 export type ManifestResult = { ok: true; manifest: ModelManifest } | { ok: false; problems: string[] };
 
+/** Most stems a manifest may list. */
+export const MAX_STEMS = 16;
+
+/** A stem name: a lower-case word (letters, digits, hyphens; starts with a letter; at most 24 characters). */
+export const STEM_NAME_PATTERN = /^[a-z][a-z0-9-]{0,23}$/;
+
 /**
- * Validates a user's manifest (parsed JSON). Problems are sentences for the screen. First version (contract):
- * 10-core completes it (and tests it).
+ * Validates a user's manifest (parsed JSON). Problems are sentences for the screen, all of them at once. The name is
+ * trimmed; sampleRate and segmentSamples may be left out (then 44100 and 343980) or equal to those; stems are
+ * unique lower-case words, at most MAX_STEMS, and not 'original' (the mixer's channel for the mix). Unknown keys are
+ * ignored. The input is never mutated; the result is a fresh object.
  */
 export function parseManifest(raw: unknown): ManifestResult {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { ok: false, problems: ['The manifest must be a JSON object with "name", "kind" and "stems".'] };
+  }
   const problems: string[] = [];
-  const o = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
-  const name = typeof o['name'] === 'string' && o['name'].trim() !== '' ? o['name'].trim() : null;
-  if (!name) problems.push('The manifest needs a "name".');
-  const kind = (MODEL_KINDS as readonly string[]).includes(o['kind'] as string) ? (o['kind'] as ModelKind) : null;
+  const o = raw as Record<string, unknown>;
+
+  const rawName = o['name'];
+  const name = typeof rawName === 'string' && rawName.trim() !== '' ? rawName.trim() : null;
+  if (!name) problems.push('The manifest needs a "name" (text).');
+
+  const rawKind = o['kind'];
+  const kind = typeof rawKind === 'string' && (MODEL_KINDS as readonly string[]).includes(rawKind) ? (rawKind as ModelKind) : null;
   if (!kind) problems.push(`"kind" must be one of ${MODEL_KINDS.map((k) => `"${k}"`).join(', ')}.`);
-  const stems = Array.isArray(o['stems']) && o['stems'].every((s) => typeof s === 'string' && /^[a-z][a-z0-9-]{0,23}$/.test(s)) ? (o['stems'] as string[]) : null;
-  if (!stems || stems.length === 0) problems.push('"stems" must list the stem names in output order (lower-case words).');
-  else if (new Set(stems).size !== stems.length) problems.push('"stems" has a name twice.');
-  const sampleRate = o['sampleRate'] ?? STEM_SAMPLE_RATE;
-  if (sampleRate !== STEM_SAMPLE_RATE) problems.push(`"sampleRate" must be ${STEM_SAMPLE_RATE}.`);
-  const segmentSamples = o['segmentSamples'] ?? SEGMENT_SAMPLES;
-  if (segmentSamples !== SEGMENT_SAMPLES) problems.push(`"segmentSamples" must be ${SEGMENT_SAMPLES} (7.8 s, as HT-Demucs).`);
+
+  const rawStems = o['stems'];
+  let stems: string[] | null = null;
+  if (!Array.isArray(rawStems) || rawStems.length === 0) {
+    problems.push('"stems" must list the stem names in the model\'s output order, e.g. ["drums", "bass", "other", "vocals"].'); // facts-ok: stem names, not game instruments
+  } else {
+    const list = rawStems as unknown[];
+    const before = problems.length;
+    const badNames = list.filter((s) => typeof s !== 'string' || !STEM_NAME_PATTERN.test(s));
+    const names = list.filter((s): s is string => typeof s === 'string');
+    const twice = [...new Set(names.filter((s, i) => names.indexOf(s) !== i))];
+    if (badNames.length > 0) {
+      problems.push(`Stem names must be lower-case words (letters, digits and hyphens, starting with a letter, at most 24 characters): ${badNames.map((s) => JSON.stringify(s) ?? String(s)).join(', ')}.`);
+    }
+    if (twice.length > 0) problems.push(`"stems" has ${twice.map((s) => `"${s}"`).join(', ')} more than once.`);
+    if (names.includes('original')) problems.push('"original" can\'t be a stem name (the mixer uses it for the song itself).');
+    if (list.length > MAX_STEMS) problems.push(`"stems" lists ${list.length} stems; at most ${MAX_STEMS}.`);
+    if (problems.length === before) stems = [...names];
+  }
+
+  const rate = o['sampleRate'];
+  if (rate !== undefined && rate !== STEM_SAMPLE_RATE) problems.push(`"sampleRate" must be ${STEM_SAMPLE_RATE} (or left out).`);
+  const seg = o['segmentSamples'];
+  if (seg !== undefined && seg !== SEGMENT_SAMPLES) problems.push(`"segmentSamples" must be ${SEGMENT_SAMPLES} (7.8 s, as HT-Demucs; or left out).`);
+
   if (problems.length > 0 || !name || !kind || !stems) return { ok: false, problems };
-  return { ok: true, manifest: { name, kind, stems: [...stems], sampleRate: STEM_SAMPLE_RATE, segmentSamples: SEGMENT_SAMPLES } };
+  return { ok: true, manifest: { name, kind, stems, sampleRate: STEM_SAMPLE_RATE, segmentSamples: SEGMENT_SAMPLES } };
 }
 
 /** An ONNX model's inputs and outputs as onnxruntime reports them (dims may be numbers, names or null). */
@@ -122,28 +155,49 @@ export interface ModelIo {
   outputs: { name: string; shape: (number | string | null)[] }[];
 }
 
+type Dim = number | string | null;
+
+/** A dim the model fixes: a non-negative number. Names, null and negative numbers (-1) are symbolic and match anything. */
+const isFixed = (d: Dim | undefined): d is number => typeof d === 'number' && d >= 0;
+const fits = (shape: readonly Dim[], want: readonly number[], skip = -1) => shape.length === want.length && shape.every((d, i) => i === skip || !isFixed(d) || d === want[i]);
+const show = (s: readonly Dim[]) => `[${s.map((d) => (d === null ? '?' : String(d))).join(',')}]`;
+const listIo = (xs: ModelIo['outputs']) => xs.map((x) => `"${x.name}" ${show(x.shape)}`).join(', ');
+
 /**
- * Why a model's inputs and outputs don't fit its manifest (empty when they fit). Symbolic dims match anything.
- * First version (contract): 10-core completes it (and tests it).
+ * Why a model's inputs and outputs don't fit its manifest (empty when they fit), as sentences for the screen.
+ * - 'waveform': one input [1,2,N]; an output [1,S,2,N].
+ * - 'demucs-spectrogram': inputs [1,2,N] and [1,4,2048,336] in that order; outputs [1,S,4,2048,336] and [1,S,2,N] in
+ *   any order.
+ * N is manifest.segmentSamples, S the manifest's stem count. Symbolic dims match anything; extra outputs are ignored.
+ * When no input takes the waveform, a message says spectrogram-in models (BS-RoFormer, SCNet) can't run yet.
  */
 export function checkModelIo(manifest: ModelManifest, io: ModelIo): string[] {
   const S = manifest.stems.length;
   const N = manifest.segmentSamples;
-  const fits = (shape: (number | string | null)[], want: number[]) => shape.length === want.length && shape.every((d, i) => typeof d !== 'number' || d === want[i]);
-  const problems: string[] = [];
+  const wave = [1, 2, N];
   const want =
     manifest.kind === 'waveform'
-      ? { inputs: [[1, 2, N]], outputs: [[1, S, 2, N]] }
-      : { inputs: [[1, 2, N], [1, 4, 2048, 336]], outputs: [[1, S, 4, 2048, 336], [1, S, 2, N]] };
-  const show = (s: (number | string | null)[]) => `[${s.join(',')}]`;
-  if (io.inputs.length !== want.inputs.length) problems.push(`The model has ${io.inputs.length} input(s); a "${manifest.kind}" model has ${want.inputs.length}.`);
-  else
+      ? { inputs: [wave], outputs: [[1, S, 2, N]] }
+      : { inputs: [wave, [1, 4, 2048, 336]], outputs: [[1, S, 4, 2048, 336], [1, S, 2, N]] };
+  const problems: string[] = [];
+
+  if (io.inputs.length !== want.inputs.length) {
+    problems.push(`The model has ${io.inputs.length} input(s) (${listIo(io.inputs) || 'none'}); a "${manifest.kind}" model has ${want.inputs.length}: ${want.inputs.map(show).join(' and ')}.`);
+  } else {
     want.inputs.forEach((w, i) => {
       const got = io.inputs[i]!;
-      if (!fits(got.shape, w)) problems.push(`Input "${got.name}" is ${show(got.shape)}; expected ${show(w)}.`);
+      if (!fits(got.shape, w)) problems.push(`Input ${i + 1} "${got.name}" is ${show(got.shape)}; expected ${show(w)}.`);
     });
+  }
+  if (!io.inputs.some((x) => fits(x.shape, wave))) {
+    problems.push(`No input takes the stereo waveform ${show(wave)}: models that take a spectrogram (such as BS-RoFormer or SCNet) can't run here yet.`);
+  }
+
   for (const w of want.outputs) {
-    if (!io.outputs.some((o) => fits(o.shape, w))) problems.push(`No output is ${show(w)} (${S} stems in the manifest); the model's outputs are ${io.outputs.map((o) => `"${o.name}" ${show(o.shape)}`).join(', ')}.`);
+    if (io.outputs.some((x) => fits(x.shape, w))) continue;
+    const otherCount = io.outputs.find((x) => fits(x.shape, w, 1) && isFixed(x.shape[1]));
+    if (otherCount) problems.push(`Output "${otherCount.name}" has ${String(otherCount.shape[1])} stems; the manifest lists ${S}.`);
+    else problems.push(`No output is ${show(w)} (${S} stems in the manifest); the model's outputs are ${listIo(io.outputs) || 'none'}.`);
   }
   return problems;
 }
