@@ -5,6 +5,9 @@
  * processes into test/ref/separation-full.json. Heavy (minutes of full CPU per backend): runs only with MTS_FULL=1,
  * never in CI:
  *   MTS_FULL=1 tools/low npx playwright test tests/e2e/separation-full.local.spec.ts --project=chromium
+ * MTS_MODEL=htdemucs6 (M3b cycle 10) picks HT-Demucs 6 on the model switch (test/htdemucs_6s_webgpu.onnx served
+ * locally) and writes test/ref/separation-full-6s.json; needs the cycle 10 Stems screen (model-choice-<id>, the
+ * per-model URL key mts.test.modelUrl.<id>).
  */
 import { execFileSync } from 'node:child_process';
 import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
@@ -18,13 +21,15 @@ import { inst, planOf } from './planFixture.ts';
 import type { Timeline } from '../../src/core/timeline/types.ts';
 
 const SONG = 'test/Meghan Trainor - No.mp3';
-const MODEL_FILE = 'test/htdemucs_embedded.onnx';
-const OUT_JSON = 'test/ref/separation-full.json';
-const URL_KEY = 'mts.test.demucsModelUrl';
+const MODEL_ID = process.env['MTS_MODEL'] === 'htdemucs6' ? 'htdemucs6' : 'htdemucs';
+const MODEL_FILE = MODEL_ID === 'htdemucs6' ? 'test/htdemucs_6s_webgpu.onnx' : 'test/htdemucs_embedded.onnx';
+const OUT_JSON = MODEL_ID === 'htdemucs6' ? 'test/ref/separation-full-6s.json' : 'test/ref/separation-full.json';
+/** The model URL override: cycle 10's per-model key, and cycle 9's (HT-Demucs only). */
+const URL_KEYS = MODEL_ID === 'htdemucs6' ? [`mts.test.modelUrl.${MODEL_ID}`] : [`mts.test.modelUrl.${MODEL_ID}`, 'mts.test.demucsModelUrl'];
 const ready = process.env['MTS_FULL'] === '1' && !process.env['CI'] && existsSync(SONG) && existsSync(MODEL_FILE);
 
 test.describe.configure({ mode: 'serial' });
-test.skip(!ready, 'local full-song check: set MTS_FULL=1 with test/htdemucs_embedded.onnx and the song present');
+test.skip(!ready, `local full-song check: set MTS_FULL=1 with ${MODEL_FILE} and the song present`);
 test.use({ launchOptions: { args: ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan'] }, trace: 'off' });
 test.setTimeout(40 * 60_000);
 
@@ -54,13 +59,13 @@ test.beforeAll(async () => {
   });
   http = srv;
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
-  modelUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/htdemucs_embedded.onnx`;
+  modelUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/${MODEL_ID}.onnx`;
 });
 test.afterAll(async () => {
   http?.closeAllConnections();
   await new Promise((r) => (http ? http.close(r) : r(undefined)));
   mkdirSync('test/ref', { recursive: true });
-  writeFileSync(OUT_JSON, JSON.stringify({ date: new Date().toISOString(), song: SONG, results }, null, 2));
+  writeFileSync(OUT_JSON, JSON.stringify({ date: new Date().toISOString(), song: SONG, model: MODEL_ID, results }, null, 2));
   console.log(JSON.stringify(results, null, 2));
 });
 
@@ -72,11 +77,11 @@ for (const backend of ['wasm', 'default'] as const) {
       if (m.type() === 'warning' || m.type() === 'error') console.log(`[${backend}] ${m.type()}: ${m.text().slice(0, 300)}`);
     });
     await page.addInitScript(
-      ([key, u]) => {
+      ({ keys, u }) => {
         localStorage.setItem('mts.firstRunDone', 'yes');
-        sessionStorage.setItem(key!, u!);
+        for (const key of keys) sessionStorage.setItem(key, u);
       },
-      [URL_KEY, modelUrl],
+      { keys: URL_KEYS, u: modelUrl },
     );
     await page.goto('./');
     await page.getByTestId('import-input').setInputFiles(SONG);
@@ -102,9 +107,13 @@ for (const backend of ['wasm', 'default'] as const) {
     await plan.set(page, planOf([inst(1, 3)]));
     await page.getByTestId('plan-to-stems').click();
     await stems.waitReady(page);
+    if (MODEL_ID !== 'htdemucs') {
+      await page.getByTestId(`model-choice-${MODEL_ID}`).check(); // nothing separated yet: switches at once
+      await expect(page.getByTestId('stems-model')).toHaveAttribute('data-model', MODEL_ID);
+    }
     await expect.poll(() => stems.modelState(page), { timeout: 60_000 }).not.toBe('checking');
     if ((await stems.modelState(page)) !== 'ready') await page.getByTestId('model-download').click();
-    await expect(page.getByTestId('model-status')).toHaveText('Model ready (180.5 MB, cached)', { timeout: 300_000 });
+    await expect(page.getByTestId('model-status')).toHaveText(/^Model ready \(.* MB, cached\)$/, { timeout: 300_000 });
     await stems.setBackend(page, backend === 'wasm' ? 'wasm' : null);
 
     let peak = browserRssMb();
@@ -118,6 +127,7 @@ for (const backend of ['wasm', 'default'] as const) {
     const run = await stems.run(page);
     const st = await stems.get(page);
     results[backend] = {
+      model: MODEL_ID,
       wallSeconds: Math.round(wallMs / 100) / 10,
       songSeconds: Math.round(end * 10) / 10,
       realTimeFactor: Math.round((wallMs / 1000 / end) * 100) / 100,

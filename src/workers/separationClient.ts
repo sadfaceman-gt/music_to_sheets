@@ -8,6 +8,7 @@
  * Contract: types final; startSeparation implemented by 9-ml.
  */
 import * as Comlink from 'comlink';
+import type { ModelManifest } from '../core/stems/models.ts';
 import type { SeparationProgress, StemRange } from '../core/stems/types.ts';
 import type { SeparationWorkerApi } from './separation.worker.ts';
 
@@ -17,8 +18,13 @@ export interface SeparationRequest {
   stereoFile: string;
   /** The ranges to run, in order (reconcileRanges(...).toRun). */
   ranges: StemRange[];
-  /** The model's bytes (loadDemucsModel); transferred to the worker. */
+  /** The model's bytes (loadModel, readCustomModel); transferred to the worker. */
   model: Uint8Array;
+  /**
+   * The model's kind and stem names in output order (project.stems.model.manifest); the worker writes one WAV per
+   * stem name. Optional (added in M3b cycle 10): default HT-Demucs, so cycle 9 callers keep working.
+   */
+  manifest?: Pick<ModelManifest, 'kind' | 'stems'>;
   /** Force a backend (e2e uses 'wasm'); default WebGPU if a non-fallback adapter exists, else WASM. */
   backend?: 'webgpu' | 'wasm';
 }
@@ -75,13 +81,14 @@ export function startSeparation(request: SeparationRequest, callbacks: Separatio
     callbacks.onProgress?.(p);
   };
 
-  const { model, ...rest } = request;
+  const { model, manifest, ...rest } = request;
+  const spec = manifest ? { kind: manifest.kind, stems: [...manifest.stems] } : undefined; // plain data for postMessage
   const transfer = model.byteOffset === 0 && model.byteLength === model.buffer.byteLength ? model : model.slice();
   const promise = new Promise<SeparationOutcome>((resolve, reject) => {
     rejectJob = reject;
     remote
       .separate(
-        Comlink.transfer({ ...rest, model: transfer }, [transfer.buffer as ArrayBuffer]),
+        Comlink.transfer({ ...rest, model: transfer, ...(spec ? { manifest: spec } : {}) }, [transfer.buffer as ArrayBuffer]),
         callbacks.onProgress ? Comlink.proxy(onProgress) : undefined,
         callbacks.onSegmentSaved ? Comlink.proxy(callbacks.onSegmentSaved) : undefined,
       )

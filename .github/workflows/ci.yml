@@ -61,6 +61,19 @@ jobs:
           mkdir -p test
           curl -L --fail --retry 3 -o test/htdemucs_embedded.onnx https://huggingface.co/timcsy/demucs-web-onnx/resolve/main/htdemucs_embedded.onnx
           echo "e5e425c17683f163a472462eb5f5a4ffcd11c31858d57fbd0833b012d8b88077  test/htdemucs_embedded.onnx" | sha256sum -c -
+      # HT-Demucs 6 (284.8 MB) for the model switch e2e (tests/e2e/stems-models.spec.ts); hash from tools/models/README.md.
+      - name: Restore the HT-Demucs 6 model
+        id: demucs6-model
+        uses: actions/cache@v4
+        with:
+          path: test/htdemucs_6s_webgpu.onnx
+          key: htdemucs6s-a3f50506
+      - name: Download the HT-Demucs 6 model
+        if: steps.demucs6-model.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p test
+          curl -L --fail --retry 3 -o test/htdemucs_6s_webgpu.onnx https://huggingface.co/kramp/htdemucs-6s-webgpu-onnx/resolve/main/htdemucs_6s.onnx
+          echo "a3f5050696cda4b2344d465123acb21ee699dad7d0634dba1d282497a04ac86a  test/htdemucs_6s_webgpu.onnx" | sha256sum -c -
       - run: npm run e2e
       - uses: actions/upload-artifact@v7
         if: failure()

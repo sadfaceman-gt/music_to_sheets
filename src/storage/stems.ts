@@ -5,7 +5,6 @@
  */
 import * as realOpfs from '../audio/opfs.ts';
 import { projectStemPrefix, STEMS_FOLDER, stemFileName, tailFileName } from '../core/stems/files.ts';
-import { STEM_KINDS } from '../core/stems/types.ts';
 import type { StemKind } from '../core/stems/types.ts';
 
 export type StemOpfs = Pick<typeof realOpfs, 'readFile' | 'deleteFile' | 'listFiles'>;
@@ -16,10 +15,16 @@ export async function readStemWav(projectId: string, rangeId: number, stem: Stem
   return file ? file.arrayBuffer() : null;
 }
 
-/** Deletes a range's four stem WAVs and its tail file (missing files are fine). */
+/**
+ * Deletes a range's stem WAVs, whatever model made them (any stem names, M3b cycle 10), and its tail file. Missing
+ * files are fine.
+ */
 export async function deleteRangeFiles(projectId: string, rangeId: number, opfs: StemOpfs = realOpfs): Promise<void> {
-  for (const stem of STEM_KINDS) await opfs.deleteFile(STEMS_FOLDER, stemFileName(projectId, rangeId, stem));
-  await opfs.deleteFile(STEMS_FOLDER, tailFileName(projectId, rangeId));
+  const prefix = stemFileName(projectId, rangeId, '').replace(/\.wav$/, '');
+  const tail = tailFileName(projectId, rangeId);
+  for (const name of await opfs.listFiles(STEMS_FOLDER)) {
+    if ((name.startsWith(prefix) && name.endsWith('.wav')) || name === tail) await opfs.deleteFile(STEMS_FOLDER, name);
+  }
 }
 
 /** Deletes every stem and tail file of a project. */
