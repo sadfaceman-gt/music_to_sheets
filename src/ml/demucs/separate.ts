@@ -6,11 +6,21 @@
  */
 import { encodePcm16, sampleOffset } from '../../core/stems/files.ts';
 import { accumulateSegment, segmentPlan } from '../../core/stems/segments.ts';
+import { BUILT_IN_MODELS } from '../../core/stems/models.ts';
+import type { ModelManifest } from '../../core/stems/models.ts';
 import { decodeTail, encodeTail } from '../../core/stems/tail.ts';
-import { MODEL_TRACK_ORDER } from '../../core/stems/types.ts';
 import type { OverlapTail, SeparationProgress, StemKind, StemRange } from '../../core/stems/types.ts';
 import { runSegment } from './processor.ts';
 import type { SegmentSession } from './processor.ts';
+
+/** What the loop needs of a model's manifest: its kind and its stem names in output order. */
+export type SeparationModel = Pick<ModelManifest, 'kind' | 'stems'>;
+
+/** HT-Demucs, the default when a caller gives no model (cycle 9 callers). */
+export const DEFAULT_SEPARATION_MODEL: SeparationModel = {
+  kind: BUILT_IN_MODELS.htdemucs.manifest.kind,
+  stems: BUILT_IN_MODELS.htdemucs.manifest.stems,
+};
 
 export interface StemIo {
   /** Source frames [start, start + frames) as left and right floats (fewer at the end of the song). */
@@ -21,7 +31,7 @@ export interface StemIo {
   writeTail(rangeId: number, bytes: Uint8Array): Promise<void>;
   deleteTail(rangeId: number): Promise<void>;
   /**
-   * Gets the range's four stem WAVs ready for `frames` frames. fresh: (re)create each with wavHeader(frames).
+   * Gets the range's stem WAVs (one per stem of the run's model) ready for `frames` frames. fresh: (re)create each with wavHeader(frames).
    * Not fresh (resuming): returns false when a file is missing or has the wrong size, so the range starts over.
    */
   prepareStems(rangeId: number, frames: number, fresh: boolean): Promise<boolean>;
@@ -34,7 +44,11 @@ export interface SeparateCallbacks {
   onSegmentSaved?: (rangeId: number, segmentsDone: number) => void;
 }
 
-/** Runs every range to the end. `backend()` says where the session runs now (it may fall back to WASM). */
+/**
+ * Runs every range to the end. `backend()` says where the session runs now (it may fall back to WASM). `model` (default
+ * HT-Demucs) gives the kind and the stem names in output order; writeStem is called with those names. A tail file
+ * with a different stem count than the model's starts its range over.
+ */
 export async function separateRanges(
   session: SegmentSession,
   backend: () => 'webgpu' | 'wasm',
@@ -42,7 +56,10 @@ export async function separateRanges(
   io: StemIo,
   callbacks: SeparateCallbacks = {},
   now: () => number = () => performance.now(),
+  model: SeparationModel = DEFAULT_SEPARATION_MODEL,
 ): Promise<void> {
+  const stems = model.stems;
+  const segmentModel = { kind: model.kind, stems: stems.length };
   const total = ranges.reduce((a, r) => a + r.segmentsTotal, 0);
   let doneOverall = 0;
   let ranCount = 0;
@@ -66,7 +83,7 @@ export async function separateRanges(
     let tail: OverlapTail | null = null;
     const saved = await io.readTail(range.id).catch(() => null);
     const decoded = saved ? decodeTail(saved) : null;
-    if (decoded && decoded.segment + 1 < plan.length && (await io.prepareStems(range.id, range.lengthSamples, false))) {
+    if (decoded && decoded.segment + 1 < plan.length && decoded.tail.sums.length === stems.length && (await io.prepareStems(range.id, range.lengthSamples, false))) {
       next = decoded.segment + 1;
       tail = decoded.tail;
     } else {
@@ -80,12 +97,12 @@ export async function separateRanges(
       const seg = plan[i]!;
       const t0 = now();
       const [left, right] = await io.readSource(range.startSample + seg.start, seg.length);
-      const output = await runSegment(session, left, right, seg);
+      const output = await runSegment(session, left, right, seg, segmentModel);
       const acc = accumulateSegment(seg, output, tail, range.lengthSamples);
       const offset = sampleOffset(acc.finalStart);
-      for (let t = 0; t < MODEL_TRACK_ORDER.length; t++) {
+      for (let t = 0; t < stems.length; t++) {
         const ch = acc.final[t]!;
-        if (ch[0]!.length > 0) await io.writeStem(range.id, MODEL_TRACK_ORDER[t]!, offset, encodePcm16(ch[0]!, ch[1]!));
+        if (ch[0]!.length > 0) await io.writeStem(range.id, stems[t]!, offset, encodePcm16(ch[0]!, ch[1]!));
       }
       tail = acc.tail;
       if (tail) await io.writeTail(range.id, encodeTail({ segment: i, tail }));

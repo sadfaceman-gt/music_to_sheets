@@ -17,7 +17,7 @@ const ORDER = ['drums', 'bass', 'other', 'vocals'] as const;
 vi.setConfig({ testTimeout: 60_000 });
 
 /** Time output only: track t = (t + 1) * 0.2 * input, plus a ripple so the overlap-add matters. */
-function fakeSession(): SegmentSession & { runs: number } {
+function fakeSession(S = 4): SegmentSession & { runs: number } {
   const s = {
     runs: 0,
     inputNames: ['mix'],
@@ -27,13 +27,13 @@ function fakeSession(): SegmentSession & { runs: number } {
       s.runs++;
       const mix = (feeds['mix'] as { data: Float32Array }).data;
       const n = SEGMENT_SAMPLES;
-      const out = new Float32Array(4 * 2 * n);
-      for (let t = 0; t < 4; t++) {
+      const out = new Float32Array(S * 2 * n);
+      for (let t = 0; t < S; t++) {
         for (let c = 0; c < 2; c++) {
           for (let i = 0; i < n; i++) out[(t * 2 + c) * n + i] = (t + 1) * 0.2 * mix[c * n + i]! + 0.01 * Math.sin(i / (50 + 7 * t));
         }
       }
-      return { time: { dims: [1, 4, 2, n], data: out } };
+      return { time: { dims: [1, S, 2, n], data: out } };
     },
   };
   return s;
@@ -56,8 +56,10 @@ class MemIo implements StemIo {
   failAfterWrites = Infinity;
   private writes = 0;
   private readonly src: [Float32Array, Float32Array];
-  constructor(src: [Float32Array, Float32Array]) {
+  private readonly order: readonly string[];
+  constructor(src: [Float32Array, Float32Array], order: readonly string[] = ORDER) {
     this.src = src;
+    this.order = order;
   }
   async readSource(start: number, frames: number): Promise<[Float32Array, Float32Array]> {
     this.reads.push(start);
@@ -75,8 +77,8 @@ class MemIo implements StemIo {
   }
   async prepareStems(id: number, frames: number, fresh: boolean) {
     const size = 44 + frames * 4;
-    if (!fresh) return ORDER.every((s) => this.stems.get(`${id}-${s}`)?.length === size);
-    for (const s of ORDER) {
+    if (!fresh) return this.order.every((s) => this.stems.get(`${id}-${s}`)?.length === size);
+    for (const s of this.order) {
       const b = new Uint8Array(size);
       b.set(wavHeader(frames));
       this.stems.set(`${id}-${s}`, b);
@@ -157,6 +159,42 @@ describe('separateRanges', () => {
     await separateRanges(fakeSession(), () => 'wasm', [range], io2);
     expect(io2.reads[0]).toBe(range.startSample);
     expect(io2.reads.length).toBe(3);
+  });
+
+  const SIX = ['drums', 'bass', 'other', 'vocals', 'guitar', 'piano']; // facts-ok: stem names, not game instruments
+  const six = { kind: 'waveform' as const, stems: SIX };
+
+  it('a 6-stem waveform model writes its six stems by name; the first four as the 4-stem run', async () => {
+    const io4 = new MemIo(src);
+    await separateRanges(fakeSession(), () => 'wasm', [range], io4);
+    const io6 = new MemIo(src, SIX);
+    await separateRanges(fakeSession(6), () => 'wasm', [range], io6, {}, undefined, six);
+    expect([...io6.stems.keys()].sort()).toEqual(SIX.map((s) => `7-${s}`).sort());
+    for (const s of ORDER) expect(Buffer.from(pcm(io6, 7, s)).equals(Buffer.from(pcm(io4, 7, s)))).toBe(true);
+    expect(pcm(io6, 7, 'piano').some((b) => b !== 0)).toBe(true);
+    expect(Buffer.from(pcm(io6, 7, 'piano')).equals(Buffer.from(pcm(io6, 7, 'guitar')))).toBe(false);
+  });
+
+  it('a 6-stem run resumes from its own tail, and a 4-stem tail starts it over', async () => {
+    const io = new MemIo(src, SIX);
+    io.failAfterWrites = 1;
+    await expect(separateRanges(fakeSession(6), () => 'wasm', [range], io, {}, undefined, six)).rejects.toThrow('crash');
+    io.failAfterWrites = Infinity;
+    io.reads = [];
+    await separateRanges(fakeSession(6), () => 'wasm', [range], io, {}, undefined, six);
+    expect(io.reads[0]).toBe(range.startSample + SEGMENT_STRIDE);
+    const whole = new MemIo(src, SIX);
+    await separateRanges(fakeSession(6), () => 'wasm', [range], whole, {}, undefined, six);
+    for (const s of SIX) expect(Buffer.from(pcm(io, 7, s)).equals(Buffer.from(pcm(whole, 7, s)))).toBe(true);
+
+    // A tail left by the 4-stem model: the 6-stem run starts the range over.
+    const four = new MemIo(src);
+    four.failAfterWrites = 1;
+    await expect(separateRanges(fakeSession(), () => 'wasm', [range], four)).rejects.toThrow('crash');
+    const mixed = new MemIo(src, SIX);
+    mixed.tails = four.tails;
+    await separateRanges(fakeSession(6), () => 'wasm', [range], mixed, {}, undefined, six);
+    expect(mixed.reads[0]).toBe(range.startSample);
   });
 });
 

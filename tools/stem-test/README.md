@@ -21,4 +21,15 @@ tool's on 30 s of "No" from 60 s. Make that reference from the app's own WAV (th
 node separate.mjs ../../test/htdemucs_embedded.onnx ../../test/stems-ref/app-input-60-30.wav ../../test/stems-ref/no-60-30 --threads 6
 ```
 
+A model with one input is run as a 'waveform' model (mix [1,2,N] -> stems [1,S,2,N], e.g. HT-Demucs 6) through
+demucs-web's segment loop and cross-fade without the spectrogram, writing all S stems (names from `--stems a,b,...`,
+else HT-Demucs 6's order drums, bass, other, vocals, guitar, piano for 6 stems). The HT-Demucs 6 parity reference
+(M3b cycle 10; `MTS_MODEL=htdemucs6` in the parity spec):
+
+```
+node separate.mjs ../../test/htdemucs_6s_webgpu.onnx ../../test/stems-ref/app-input-60-30.wav ../../test/stems-ref/no-60-30-6s --threads 6
+```
+
+That made 6 segments of 30 s in 24 s on 6 threads (2026-11-29); the stems sum to the mix within 21.2 dB.
+
 Model SHA-256 (2026-11-21): e5e425c17683f163a472462eb5f5a4ffcd11c31858d57fbd0833b012d8b88077

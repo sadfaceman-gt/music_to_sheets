@@ -5,6 +5,10 @@
 //
 // Runs only with MTS_PARITY=1 and when test/htdemucs_embedded.onnx and the song exist (never in CI; heavy):
 //   MTS_PARITY=1 npx playwright test tests/e2e/separation-parity.local.spec.ts --project=chromium
+// MTS_MODEL=htdemucs6 (M3b) runs HT-Demucs 6 (test/htdemucs_6s_webgpu.onnx) against test/stems-ref/no-60-30-6s/ and
+// writes test/ref/separation-parity-6s.json; its reference:
+//   cd tools/stem-test && node separate.mjs ../../test/htdemucs_6s_webgpu.onnx ../../test/stems-ref/app-input-60-30.wav ../../test/stems-ref/no-60-30-6s --threads 6
+// The WebGPU pass is skipped (and logged) when nvidia-smi shows more than GPU_BUSY_MB in use by other programs.
 // WebGPU: --use-angle=vulkan (below) gives headless Chromium the real GPU; without it the adapter is SwiftShader.
 // The reference must be separated from the app's own stored WAV: the browser's mp3 decode differs from the tool's
 // (only about 33 dB apart), which alone would cost the stems their 30 dB. Each run writes the app's clip to
@@ -21,13 +25,20 @@ import type { Page } from '@playwright/test';
 import type { ViteDevServer } from 'vite';
 
 const SONG = 'test/Meghan Trainor - No.mp3';
-const MODEL = 'test/htdemucs_embedded.onnx';
-const REF_DIR = 'test/stems-ref/no-60-30';
-const OUT_JSON = 'test/ref/separation-parity.json';
+/** MTS_MODEL=htdemucs6 runs HT-Demucs 6 (M3b) against test/stems-ref/no-60-30-6s; default HT-Demucs. */
+const MODEL_ID = process.env['MTS_MODEL'] === 'htdemucs6' ? 'htdemucs6' : 'htdemucs';
+const SETUP = {
+  htdemucs: { file: 'test/htdemucs_embedded.onnx', refDir: 'test/stems-ref/no-60-30', json: 'test/ref/separation-parity.json' },
+  htdemucs6: { file: 'test/htdemucs_6s_webgpu.onnx', refDir: 'test/stems-ref/no-60-30-6s', json: 'test/ref/separation-parity-6s.json' },
+}[MODEL_ID];
+const MODEL = SETUP.file;
+const REF_DIR = SETUP.refDir;
+const OUT_JSON = SETUP.json;
+/** The WebGPU pass is skipped when other programs hold more GPU memory than this (the RTX 3050 has 4 GB). */
+const GPU_BUSY_MB = 1024;
 const START = 60;
 const DURATION = 30;
 const RATE = 44100;
-const STEMS = ['vocals', 'drums', 'bass', 'other'] as const;
 const PORT = 5199;
 const BASE = `http://localhost:${PORT}/music_to_sheets/`;
 /** The dev server serves the git-ignored local copy (same origin; no 180 MB through Playwright). */
@@ -36,9 +47,18 @@ const MODEL_URL = `${BASE}${MODEL}`;
 const ready = process.env['MTS_PARITY'] === '1' && existsSync(SONG) && existsSync(MODEL) && !process.env['CI'];
 
 test.describe.configure({ mode: 'serial' });
-test.skip(!ready, 'local parity check: set MTS_PARITY=1 with test/htdemucs_embedded.onnx and the song present');
+test.skip(!ready, `local parity check: set MTS_PARITY=1 with ${MODEL} and the song present`);
 test.use({ launchOptions: { args: ['--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan'] }, trace: 'off' });
 test.setTimeout(30 * 60_000);
+
+/** GPU memory in use (MB) per nvidia-smi, or null without it. */
+function gpuUsedMb(): number | null {
+  try {
+    return Number(execFileSync('nvidia-smi', ['--query-gpu=memory.used', '--format=csv,noheader,nounits'], { encoding: 'utf8' }).trim().split('\n')[0]);
+  } catch {
+    return null;
+  }
+}
 
 function pcm16(buf: Buffer): [Float32Array, Float32Array] {
   // 44-byte header (both writers), stereo 16-bit.
@@ -166,11 +186,24 @@ test('the browser separation matches the Node reference (>= 30 dB per stem)', as
     return a ? { fallback: !!a.info?.isFallbackAdapter, vendor: a.info?.vendor ?? '', architecture: a.info?.architecture ?? '' } : null;
   });
   console.log(`WebGPU adapter: ${JSON.stringify(hasGpu)}`);
-  const backends: ('wasm' | 'webgpu')[] = hasGpu && !hasGpu.fallback ? ['wasm', 'webgpu'] : ['wasm'];
+  const gpuUsed = gpuUsedMb();
+  const gpuBusy = gpuUsed !== null && gpuUsed > GPU_BUSY_MB;
+  if (gpuBusy) console.log(`WebGPU pass skipped: ${gpuUsed} MB of GPU memory in use by other programs`);
+  const backends: ('wasm' | 'webgpu')[] = hasGpu && !hasGpu.fallback && !gpuBusy ? ['wasm', 'webgpu'] : ['wasm'];
+  const builtIn = await page.evaluate(async (id) => {
+    type Models = typeof import('../../src/core/stems/models.ts');
+    const at = '/music_to_sheets/src/core/stems/models.ts';
+    const { BUILT_IN_MODELS } = (await import(/* @vite-ignore */ at)) as Models;
+    const m = BUILT_IN_MODELS[id as 'htdemucs' | 'htdemucs6'];
+    return { sha256: m.sha256, bytes: m.bytes, manifest: m.manifest };
+  }, MODEL_ID);
+  const STEMS = builtIn.manifest.stems;
 
   const results: Record<string, unknown> = {
     date: new Date().toISOString(),
     song: path.basename(SONG),
+    model: MODEL_ID,
+    gpuUsedMbBefore: gpuUsed,
     clip: { start: START, duration: DURATION },
     inputSnrDb: Number(inputSnr.toFixed(2)),
     webgpuAdapter: hasGpu,
@@ -186,29 +219,29 @@ test('the browser separation matches the Node reference (>= 30 dB per stem)', as
     }, 1000);
     const before = browserRssMb();
     const run = await page.evaluate(
-      async ({ projectId, stereoFile, url, backend, rangeId, start, length }) => {
+      async ({ projectId, stereoFile, url, backend, rangeId, start, length, builtIn }) => {
         // Modules from the dev server (typed loosely: the page has no access to the test's imports).
         type Client = typeof import('../../src/workers/separationClient.ts');
         type Model = typeof import('../../src/ml/demucs/model.ts');
         type Ranges = typeof import('../../src/core/stems/ranges.ts');
         const load = (p: string): Promise<unknown> => import(/* @vite-ignore */ `/music_to_sheets/src/${p}`);
         const { startSeparation } = (await load('workers/separationClient.ts')) as Client;
-        const { loadDemucsModel } = (await load('ml/demucs/model.ts')) as Model;
+        const { loadModel } = (await load('ml/demucs/model.ts')) as Model;
         const { pendingRange } = (await load('core/stems/ranges.ts')) as Ranges;
         const t0 = performance.now();
-        const model = await loadDemucsModel({ url });
+        const model = await loadModel({ url, sha256: builtIn.sha256, bytes: builtIn.bytes });
         const loadMs = performance.now() - t0;
         const range = pendingRange(rangeId, { start, end: start + length });
         const saved: number[] = [];
         const etas: (number | null)[] = [];
         const t1 = performance.now();
         const out = await startSeparation(
-          { projectId, stereoFile, ranges: [range], model, backend },
+          { projectId, stereoFile, ranges: [range], model, backend, manifest: builtIn.manifest },
           { onSegmentSaved: () => saved.push(Math.round(performance.now() - t1)), onProgress: (p: { etaSeconds: number | null }) => etas.push(p.etaSeconds) },
         ).promise;
         return { loadMs, wallMs: performance.now() - t1, ...out, segments: range.segmentsTotal, savedAtMs: saved, lastEta: etas.at(-1) ?? null };
       },
-      { projectId, stereoFile, url: MODEL_URL, backend, rangeId, start: START * RATE, length: DURATION * RATE },
+      { projectId, stereoFile, url: MODEL_URL, backend, rangeId, start: START * RATE, length: DURATION * RATE, builtIn },
     );
     clearInterval(timer);
     console.log(`${backend}: ${JSON.stringify(run)}; browser RSS ${before} MB before, peak ${peak} MB`);
