@@ -1,23 +1,25 @@
 /**
- * Where the Stems step fetches the HT-Demucs model: DEMUCS_MODEL.url, or a URL the e2e tests set through the test hook
- * (kept in sessionStorage so it survives a reload in the same tab).
+ * Where the Stems step fetches a built-in model (M3a cycle 9; per model since M3b cycle 10): the registry's URL, or a
+ * URL the e2e tests set through the test hook (kept in sessionStorage so it survives a reload in the same tab).
  */
-import { DEMUCS_MODEL } from '../ml/demucs/model.ts';
+import { BUILT_IN_MODELS } from '../core/stems/models.ts';
+import type { BuiltInModel } from '../core/stems/models.ts';
 
-const KEY = 'mts.test.demucsModelUrl';
+const KEY_PREFIX = 'mts.test.modelUrl.';
 
-export function modelUrl(): string {
+export function modelUrl(id: BuiltInModel['id']): string {
+  const url = BUILT_IN_MODELS[id].url;
   try {
-    return sessionStorage.getItem(KEY) ?? DEMUCS_MODEL.url;
+    return sessionStorage.getItem(KEY_PREFIX + id) ?? url;
   } catch {
-    return DEMUCS_MODEL.url;
+    return url;
   }
 }
 
-export function setModelUrlOverride(url: string | null): void {
+export function setModelUrlOverride(url: string | null, id: BuiltInModel['id'] = 'htdemucs'): void {
   try {
-    if (url === null) sessionStorage.removeItem(KEY);
-    else sessionStorage.setItem(KEY, url);
+    if (url === null) sessionStorage.removeItem(KEY_PREFIX + id);
+    else sessionStorage.setItem(KEY_PREFIX + id, url);
   } catch {
     // Storage blocked: the default URL stays.
   }

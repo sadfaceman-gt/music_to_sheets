@@ -20,7 +20,7 @@ import type { StemRange } from '../../src/core/stems/types.ts';
 const MODEL_FILE = 'test/htdemucs_embedded.onnx';
 const MODEL_PATH = 'e2e-model/htdemucs_embedded.onnx';
 const MODEL_BYTES = 180534758;
-const URL_KEY = 'mts.test.demucsModelUrl';
+const URL_KEY = 'mts.test.modelUrl.htdemucs';
 const hasModel = existsSync(MODEL_FILE);
 
 /**
@@ -427,7 +427,7 @@ test.describe('Stems step on a short song', () => {
     await expect(page.getByTestId('plan-separation-repeats')).toHaveCount(0);
   });
 
-  test('a cycle 8 project (schema v5) opens as v6 with no stems', async () => {
+  test('a cycle 8 project (schema v5) opens as v7 (HT-Demucs) with no stems', async () => {
     await page.waitForTimeout(2500);
     await page.evaluate(
       () =>
@@ -460,6 +460,8 @@ test.describe('Stems step on a short song', () => {
     const s = await stems.get(page);
     expect(s.ranges).toEqual([]);
     expect(s.modelSha256).toBeNull();
+    expect(s.model.id).toBe('htdemucs');
+    expect(s.model.manifest.stems).toEqual(['drums', 'bass', 'other', 'vocals']);
     expect(s.roles).toEqual({ vocals: 'lead', drums: 'drums', bass: 'bass', other: 'harmony' });
     expect(await page.evaluate(() => (globalThis as unknown as MtsHooks).__mtsStems!.getMixer().gains)).toEqual({ original: 1, vocals: 1, drums: 1, bass: 1, other: 1 });
     await expect(page.getByTestId('step-stems')).toBeEnabled();

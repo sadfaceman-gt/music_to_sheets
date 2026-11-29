@@ -36,6 +36,14 @@ describe('stem files', () => {
     expect([...o.files.keys()].sort()).toEqual(rangeFiles('p', 2).map((n) => `${STEMS_FOLDER}/${n}`).sort());
   });
 
+  it("deletes a range's files whatever its stem names (six stems, a custom model), not range 12's", async () => {
+    const names = ['drums', 'bass', 'other', 'vocals', 'guitar', 'piano', 'my-stem']; // facts-ok: stem names, not game instruments
+    const six = (p: string, r: number) => [...names.map((s) => stemFileName(p, r, s)), tailFileName(p, r)];
+    const o = fakeOpfs([...six('p', 1), ...six('p', 12), ...six('q', 1)]);
+    await deleteRangeFiles('p', 1, o.api);
+    expect([...o.files.keys()].sort()).toEqual([...six('p', 12), ...six('q', 1)].map((n) => `${STEMS_FOLDER}/${n}`).sort());
+  });
+
   it("deletes every file of a project, not another project's", async () => {
     const o = fakeOpfs([...rangeFiles('p', 1), ...rangeFiles('p', 7), ...rangeFiles('q', 1)]);
     await deleteProjectStems('p', o.api);
