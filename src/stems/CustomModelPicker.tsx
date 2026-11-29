@@ -24,6 +24,7 @@ interface Props {
   onProblems?: (problems: string[]) => void;
 }
 
+/** A refused file stays stored (OPFS, by SHA-256): another project may use the same file with its own manifest. */
 export function CustomModelPicker({ disabled, onAccept, onProblems }: Props) {
   const [onnx, setOnnx] = useState<File | null>(null);
   const [name, setName] = useState('');

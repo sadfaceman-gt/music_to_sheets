@@ -127,12 +127,11 @@ export function useModel(model: StemModel): ModelControls {
     setState({ kind: 'loadingFile' });
     const done = b
       ? builtInFromFile(b, file).then(() => ({ kind: 'ready' }) as ModelState)
-      : storeCustom(file).then(
-          (s): ModelState =>
-            s.sha256 === m.sha256
-              ? { kind: 'ready' }
-              : { kind: 'error', code: 'different', message: `That isn't the same file: ${m.manifest.name} is ${mbText(m.bytes)} with SHA-256 ${m.sha256.slice(0, 12)}…; this one is ${mbText(s.bytes)}, ${s.sha256.slice(0, 12)}….` },
-        );
+      : storeCustom(file).then((s): ModelState => {
+          if (s.sha256 === m.sha256) return { kind: 'ready' };
+          // Not the project's file. It stays stored: another project may use it.
+          return { kind: 'error', code: 'different', message: `That isn't the same file: ${m.manifest.name} is ${mbText(m.bytes)} with SHA-256 ${m.sha256.slice(0, 12)}…; this one is ${mbText(s.bytes)}, ${s.sha256.slice(0, 12)}….` };
+        });
     done.then(
       (s) => seq === checkSeq.current && setState(s),
       (e: unknown) => seq === checkSeq.current && setState(errorState(e)),

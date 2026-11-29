@@ -196,7 +196,33 @@ export const stems = {
   pieces: (page: Page) => page.evaluate(() => (globalThis as unknown as MtsHooks).__mtsStems!.getPieces()),
   modelState: (page: Page) => page.evaluate(() => (globalThis as unknown as MtsHooks).__mtsStems!.getModelState()),
   setBackend: (page: Page, b: 'webgpu' | 'wasm' | null) => page.evaluate((x) => (globalThis as unknown as MtsHooks).__mtsStems!.setBackend(x), b),
-  setModelUrl: (page: Page, url: string | null) => page.evaluate((x) => (globalThis as unknown as MtsHooks).__mtsStems!.setModelUrl(x), url),
+  setModelUrl: (page: Page, url: string | null, id: 'htdemucs' | 'htdemucs6' = 'htdemucs') =>
+    page.evaluate(([x, i]) => (globalThis as unknown as MtsHooks).__mtsStems!.setModelUrl(x, i), [url, id] as const),
+  model: (page: Page) => page.evaluate(() => (globalThis as unknown as MtsHooks).__mtsStems!.getModel()),
+  switchDialog: (page: Page) => page.evaluate(() => (globalThis as unknown as MtsHooks).__mtsStems!.getSwitchDialog()),
+  customProblems: (page: Page) => page.evaluate(() => (globalThis as unknown as MtsHooks).__mtsStems!.getCustomProblems()),
+  /** The project's files in the OPFS stems folder, with their sizes. */
+  files: (page: Page, projectId: string) =>
+    page.evaluate(async (id) => {
+      const root = await navigator.storage.getDirectory();
+      const dir = await root.getDirectoryHandle('stems', { create: true });
+      const out: Record<string, number> = {};
+      for await (const [name, h] of (dir as unknown as { entries(): AsyncIterable<[string, FileSystemFileHandle]> }).entries()) {
+        if (name.startsWith(`${id}-`)) out[name] = (await h.getFile()).size;
+      }
+      return out;
+    }, projectId),
+  /** The largest absolute 16-bit sample of a stem WAV (0 = silent; reads the data after the 44-byte header). */
+  peak: (page: Page, file: string) =>
+    page.evaluate(async (name) => {
+      const root = await navigator.storage.getDirectory();
+      const dir = await root.getDirectoryHandle('stems');
+      const buf = await (await (await dir.getFileHandle(name)).getFile()).arrayBuffer();
+      const v = new DataView(buf);
+      let peak = 0;
+      for (let i = 44; i + 1 < buf.byteLength; i += 2) peak = Math.max(peak, Math.abs(v.getInt16(i, true)));
+      return peak;
+    }, file),
   /** Waits until the Stems step has loaded its project. */
   async waitReady(page: Page) {
     await page.getByTestId('stems-screen').waitFor();
