@@ -149,6 +149,50 @@ describe('parseProject migration', () => {
     expect(Object.keys(p.stems.mixer).sort()).toEqual(['bass', 'drums', 'original', 'other', 'vocals']);
   });
 
+  it('migrates a v6 record whose roles or mixer miss a stem, filling them in', () => {
+    const base = parseProject(v1Record());
+    const v6Stems: Record<string, unknown> = { ...base.stems, roles: { vocals: 'counterMelody' }, mixer: { vocals: { mute: true, solo: false, volume: 0.5 } } };
+    delete v6Stems.model;
+    const p = parseProject({ ...base, schemaVersion: 6, stems: v6Stems });
+    expect(p.stems.roles).toEqual({ drums: 'drums', bass: 'bass', other: 'harmony', vocals: 'counterMelody' });
+    expect(p.stems.mixer['vocals']).toEqual({ mute: true, solo: false, volume: 0.5 });
+    expect(p.stems.mixer['original']).toEqual({ mute: false, solo: false, volume: 1 });
+    expect(Object.keys(p.stems.mixer).sort()).toEqual(['bass', 'drums', 'original', 'other', 'vocals']);
+  });
+
+  it('round-trips a record with a custom model and its manifest', () => {
+    const base = parseProject(v1Record());
+    const manifest = { name: 'My 5-stem', kind: 'waveform' as const, stems: ['vocals', 'drums', 'bass', 'keys', 'fx-2'], sampleRate: 44100, segmentSamples: 343980 }; // facts-ok: stem names, not game instruments
+    const model = { id: 'custom' as const, sha256: 'c'.repeat(64), bytes: 123456, manifest };
+    const stems = { ...emptyStems(model), modelSha256: 'c'.repeat(64), roles: { ...emptyStems(model).roles, keys: 'counterMelody' as const } };
+    const p = parseProject({ ...base, stems });
+    expect(p.stems).toEqual(stems);
+    expect(p.stems.roles).toEqual({ vocals: 'lead', drums: 'drums', bass: 'bass', keys: 'counterMelody', 'fx-2': 'harmony' }); // facts-ok: stem names, not game instruments
+    expect(parseProject(JSON.parse(JSON.stringify(p)))).toEqual(p);
+  });
+
+  it('completes a stored record: missing roles and channels added, stray ones dropped', () => {
+    const base = parseProject(v1Record());
+    const model = stemModelOf(BUILT_IN_MODELS.htdemucs6);
+    const stems = { ...emptyStems(model), roles: { guitar: 'lead', drum: 'drums' }, mixer: { piano: { mute: true, solo: false, volume: 0.2 }, old: { mute: false, solo: true, volume: 1 } } }; // facts-ok: stem names, not game instruments
+    const p = parseProject({ ...base, stems });
+    expect(p.stems.roles).toEqual({ drums: 'drums', bass: 'bass', other: 'harmony', vocals: 'lead', guitar: 'lead', piano: 'harmony' }); // facts-ok: stem names, not game instruments
+    expect(Object.keys(p.stems.mixer)).toEqual(['original', 'drums', 'bass', 'other', 'vocals', 'guitar', 'piano']); // facts-ok: stem names, not game instruments
+    expect(p.stems.mixer['piano']).toEqual({ mute: true, solo: false, volume: 0.2 });
+    expect(p.stems.mixer['original']).toEqual({ mute: false, solo: false, volume: 1 });
+  });
+
+  it('refuses a model manifest with a stem name that is not a lower-case word, a repeated name or "original"', () => {
+    const base = parseProject(v1Record());
+    const withStems = (names: string[]) => ({ ...base, stems: { ...base.stems, model: { ...base.stems.model, manifest: { ...base.stems.model.manifest, stems: names } } } });
+    expect(parseProject(withStems(['drums', 'bass', 'other', 'vocals'])).stems.model.manifest.stems).toHaveLength(4); // facts-ok: stem names, not game instruments
+    for (const bad of [['Drums'], ['lead vocals'], ['a', 'a'], ['original'], [], ['x_y'], Array.from({ length: 17 }, (_, i) => `s${i}`)]) {
+      expect(() => parseProject(withStems(bad))).toThrow();
+    }
+    expect(() => parseProject({ ...base, stems: { ...base.stems, roles: { Vocals: 'lead' } } })).toThrow(); // facts-ok: stem names, not game instruments
+    expect(() => parseProject({ ...base, stems: { ...base.stems, model: { ...base.stems.model, id: 'other' } } })).toThrow();
+  });
+
   it('refuses a stem range with a bad status or a negative start', () => {
     const base = parseProject(v1Record());
     const range = { id: 1, startSample: 0, lengthSamples: 441000, segmentsTotal: 2, segmentsDone: 1, status: 'partial' };
