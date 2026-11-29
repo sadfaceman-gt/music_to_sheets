@@ -1,7 +1,7 @@
 // Local only (Done-check 3, M3a): separates 30 s of a test song (60-90 s) in the browser with the real separation
 // worker, onnxruntime-web and OPFS, on WASM and then WebGPU when Chromium has a real adapter, and compares each stem
 // with the Node reference (tools/stem-test/separate.mjs on the same clip, test/stems-ref/no-60-30/). Pass: every
-// stem >= 30 dB SNR. Writes test/ref/separation-parity.json.
+// stem >= 30 dB SNR, or an error under one 16-bit step (-96 dBFS) for a near-silent stem. Writes test/ref/separation-parity.json.
 //
 // Runs only with MTS_PARITY=1 and when test/htdemucs_embedded.onnx and the song exist (never in CI; heavy):
 //   MTS_PARITY=1 npx playwright test tests/e2e/separation-parity.local.spec.ts --project=chromium
@@ -87,6 +87,20 @@ function snr(ref: [Float32Array, Float32Array], got: [Float32Array, Float32Array
   }
   return 10 * Math.log10(sig / Math.max(err, 1e-20));
 }
+
+/** RMS of the difference between two stereo signals, in dBFS. */
+function errorDbfs(ref: [Float32Array, Float32Array], got: [Float32Array, Float32Array]): number {
+  const n = Math.min(ref[0].length, got[0].length);
+  let err = 0;
+  for (let c = 0; c < 2; c++) for (let i = 0; i < n; i++) err += (ref[c]![i]! - got[c]![i]!) ** 2;
+  return 10 * Math.log10(Math.max(err / (2 * n), 1e-20));
+}
+
+/**
+ * Below one 16-bit step (-96 dBFS RMS) a difference can't be stored, so a near-silent stem (HT-Demucs 6's piano in
+ * "No" is at -74 dBFS) can miss 30 dB SNR on rounding alone; it passes when its error is under this (cycle 10).
+ */
+const ERROR_FLOOR_DBFS = -96;
 
 /** Total RSS (MB) of the browser's processes, sampled from ps. */
 function browserRssMb(): number {
@@ -247,15 +261,19 @@ test('the browser separation matches the Node reference (>= 30 dB per stem)', as
     console.log(`${backend}: ${JSON.stringify(run)}; browser RSS ${before} MB before, peak ${peak} MB`);
 
     const snrs: Record<string, number> = {};
+    const errors: Record<string, number> = {};
     for (const stem of STEMS) {
       const got = await fetchFile(page, 'stems', `${projectId}-r${rangeId}-${stem}.wav`);
       writeFileSync(path.join(REF_DIR, `app-${backend}-${stem}.wav`), got);
-      const s = snr(pcm16(readFileSync(path.join(REF_DIR, `${stem}.wav`))), pcm16(got));
+      const ref = pcm16(readFileSync(path.join(REF_DIR, `${stem}.wav`)));
+      const s = snr(ref, pcm16(got));
+      const e = errorDbfs(ref, pcm16(got));
       snrs[stem] = Number(s.toFixed(2));
-      if (s < 30) failures.push(`${backend} ${stem}: ${s.toFixed(1)} dB`);
+      errors[stem] = Number(e.toFixed(1));
+      if (s < 30 && e > ERROR_FLOOR_DBFS) failures.push(`${backend} ${stem}: ${s.toFixed(1)} dB SNR, error ${e.toFixed(1)} dBFS`);
     }
-    console.log(`${backend} SNR: ${JSON.stringify(snrs)}`);
-    (results['runs'] as unknown[]).push({ requested: backend, ...run, snrDb: snrs, rssBeforeMb: before, rssPeakMb: peak });
+    console.log(`${backend} SNR: ${JSON.stringify(snrs)}; error dBFS: ${JSON.stringify(errors)}`);
+    (results['runs'] as unknown[]).push({ requested: backend, ...run, snrDb: snrs, errorDbfs: errors, rssBeforeMb: before, rssPeakMb: peak });
   }
 
   mkdirSync(path.dirname(OUT_JSON), { recursive: true });
