@@ -1,5 +1,8 @@
-// Usage: node separate.mjs <model.onnx> <input.mp3|input.wav> <outDir> [--start <s>] [--duration <s>] [--threads <n>]
+// Usage: node separate.mjs <model.onnx> <input.mp3|input.wav> <outDir> [--start <s>] [--duration <s>] [--threads <n>] [--stems a,b,...]
 // Runs the same demucs-web JS pipeline the browser would use, with onnxruntime-node (CPU) as the backend.
+// A model with one input is a 'waveform' model (mix [1,2,N] -> stems [1,S,2,N], e.g. HT-Demucs 6): it runs through
+// demucs-web's segment loop and cross-fade without the spectrogram, and writes all S stems (names from --stems, else
+// HT-Demucs 6's order for 6 stems, else stem0, stem1, ...).
 // --start/--duration separate a clip (seconds, after resampling to 44.1 kHz). A .wav input must be 16-bit PCM (e.g.
 // the app's stored 44.1 kHz stereo copy), read as src/storage/wav.ts parseWav does. The clip that was separated is
 // written to <outDir>/input.wav too.
@@ -11,9 +14,11 @@ import { MPEGDecoder } from 'mpg123-decoder';
 
 const positional = [];
 const flags = {};
+let stemsFlag = null;
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
-  if (argv[i].startsWith('--')) flags[argv[i].slice(2)] = Number(argv[++i]);
+  if (argv[i] === '--stems') stemsFlag = argv[++i];
+  else if (argv[i].startsWith('--')) flags[argv[i].slice(2)] = Number(argv[++i]);
   else positional.push(argv[i]);
 }
 const [modelPath, inPath, outDir] = positional;
@@ -90,7 +95,73 @@ if (flags.start !== undefined || flags.duration !== undefined) {
 }
 writeWav(path.join(outDir, 'input.wav'), L, R, 44100);
 
+const SEGMENT = 343980; // demucs-web TRAINING_SAMPLES
+const SIX_STEMS = ['drums', 'bass', 'other', 'vocals', 'guitar', 'piano']; // HT-Demucs 6 output order
+
+/**
+ * A 'waveform' model (one input, mix [1,2,N] -> stems [1,S,2,N], e.g. HT-Demucs 6): demucs-web's separate() loop
+ * (same segments, 25% overlap, same cross-fade window and weight division) without its spectrogram front end.
+ */
+async function separateWaveform(session, L, R, names) {
+  const total = L.length;
+  const stride = Math.floor(SEGMENT * 0.75);
+  const numSegments = Math.ceil((total - SEGMENT) / stride) + 1;
+  let outputs = null;
+  const weights = new Float32Array(total);
+  let done = 0;
+  for (let start = 0; start < total; start += stride) {
+    const segLen = Math.min(start + SEGMENT, total) - start;
+    const mix = new Float32Array(2 * SEGMENT);
+    mix.set(L.subarray(start, start + segLen), 0);
+    mix.set(R.subarray(start, start + segLen), SEGMENT);
+    const res = await session.run({ [session.inputNames[0]]: new ort.Tensor('float32', mix, [1, 2, SEGMENT]) });
+    const out = Object.values(res).find((t) => t.dims.length === 4 && t.dims[2] === 2);
+    if (!out) throw new Error(`no [1,S,2,N] output: ${Object.entries(res).map(([k, t]) => `${k} [${t.dims}]`).join(', ')}`);
+    const [, S, C, N] = out.dims;
+    if (!outputs) outputs = Array.from({ length: S }, () => ({ left: new Float32Array(total), right: new Float32Array(total) }));
+    const win = new Float32Array(segLen);
+    for (let i = 0; i < segLen; i++) win[i] = Math.min(Math.min(i / (stride * 0.5), 1), Math.min((segLen - i) / (stride * 0.5), 1));
+    for (let t = 0; t < S; t++) {
+      for (let i = 0; i < segLen; i++) {
+        outputs[t].left[start + i] += out.data[(t * C) * N + i] * win[i];
+        outputs[t].right[start + i] += out.data[(t * C + 1) * N + i] * win[i];
+      }
+    }
+    for (let i = 0; i < segLen; i++) weights[start + i] += win[i];
+    done++;
+    console.log(`segment ${done}/${numSegments} (${((Date.now() - t0) / 1000).toFixed(0)} s)`);
+  }
+  for (const o of outputs) for (let i = 0; i < total; i++) if (weights[i] > 0) { o.left[i] /= weights[i]; o.right[i] /= weights[i]; }
+  const stemNames = names ?? (outputs.length === 6 ? SIX_STEMS : outputs.map((_, i) => `stem${i}`));
+  if (stemNames.length !== outputs.length) throw new Error(`--stems names ${stemNames.length} stems; the model gives ${outputs.length}`);
+  return Object.fromEntries(stemNames.map((n, i) => [n, outputs[i]]));
+}
+
 const t0 = Date.now();
+const mbytes = fs.readFileSync(modelPath);
+const probe = await ort.InferenceSession.create(mbytes, { executionProviders: ['cpu'], intraOpNumThreads: flags.threads ?? 10 });
+if (probe.inputNames.length === 1) {
+  console.log(`waveform model loaded in ${((Date.now() - t0) / 1000).toFixed(1)} s; inputs=${probe.inputNames} outputs=${probe.outputNames}`);
+  const names = stemsFlag ? stemsFlag.split(',') : null;
+  const t1 = Date.now();
+  const res = await separateWaveform(probe, L, R, names);
+  const secs = (Date.now() - t1) / 1000;
+  console.log(`separated in ${secs.toFixed(1)} s (${(secs / (L.length / 44100)).toFixed(2)}x real time)`);
+  await probe.release();
+  for (const [name, o] of Object.entries(res)) writeWav(path.join(outDir, `${name}.wav`), o.left, o.right, 44100);
+  let err = 0, sig = 0;
+  const all = Object.values(res);
+  for (let i = 0; i < L.length; i += 7) {
+    let s = 0;
+    for (const o of all) s += o.left[i];
+    err += (s - L[i]) ** 2; sig += L[i] ** 2;
+  }
+  console.log(`stem-sum vs mix: ${(10 * Math.log10(sig / err)).toFixed(1)} dB SNR`);
+  console.log('wrote', fs.readdirSync(outDir).join(', '));
+  process.exit(0);
+}
+await probe.release();
+
 let lastPct = -10;
 const proc = new DemucsProcessor({
   ort,
@@ -101,8 +172,7 @@ const proc = new DemucsProcessor({
   },
   onLog: (phase, msg) => console.log(`[${phase}] ${msg}`),
 });
-const mb = fs.readFileSync(modelPath);
-await proc.loadModel(mb.buffer.slice(mb.byteOffset, mb.byteOffset + mb.byteLength));
+await proc.loadModel(mbytes.buffer.slice(mbytes.byteOffset, mbytes.byteOffset + mbytes.byteLength));
 console.log(`model loaded in ${((Date.now() - t0) / 1000).toFixed(1)} s; inputs=${proc.session.inputNames} outputs=${proc.session.outputNames}`);
 
 const t1 = Date.now();
