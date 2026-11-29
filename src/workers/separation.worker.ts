@@ -10,10 +10,9 @@
 import * as Comlink from 'comlink';
 import { SOURCES_FOLDER } from '../core/project/schema.ts';
 import { STEMS_FOLDER, WAV_HEADER_BYTES, FRAME_BYTES, stemFileName, tailFileName, wavHeader } from '../core/stems/files.ts';
-import { STEM_KINDS } from '../core/stems/types.ts';
 import type { SeparationProgress, StemKind, StemRange } from '../core/stems/types.ts';
-import { separateRanges, wavSource } from '../ml/demucs/separate.ts';
-import type { StemIo } from '../ml/demucs/separate.ts';
+import { DEFAULT_SEPARATION_MODEL, separateRanges, wavSource } from '../ml/demucs/separate.ts';
+import type { SeparationModel, StemIo } from '../ml/demucs/separate.ts';
 import { createDemucsSession } from '../ml/demucs/session.ts';
 
 interface SyncHandle {
@@ -33,8 +32,8 @@ function isNotFound(e: unknown): boolean {
   return e instanceof DOMException && e.name === 'NotFoundError';
 }
 
-/** OPFS StemIo for one project; keeps the current range's four sync handles open. */
-async function opfsIo(projectId: string, stereoFile: string): Promise<{ io: StemIo; source: Awaited<ReturnType<typeof wavSource>>; close(): void }> {
+/** OPFS StemIo for one project and model; keeps the current range's sync handles (one per stem) open. */
+async function opfsIo(projectId: string, stereoFile: string, stemNames: readonly StemKind[]): Promise<{ io: StemIo; source: Awaited<ReturnType<typeof wavSource>>; close(): void }> {
   const sources = await folder(SOURCES_FOLDER);
   const file = await (await sources.getFileHandle(stereoFile)).getFile();
   const source = await wavSource(file);
@@ -58,7 +57,7 @@ async function opfsIo(projectId: string, stereoFile: string): Promise<{ io: Stem
     closeOpen();
     const handles = new Map<StemKind, SyncHandle>();
     try {
-      for (const stem of STEM_KINDS) {
+      for (const stem of stemNames) {
         const fh = await stems.getFileHandle(stemFileName(projectId, rangeId, stem), { create });
         const h = (await (fh as unknown as { createSyncAccessHandle(): Promise<SyncHandle> }).createSyncAccessHandle()) as SyncHandle;
         handles.set(stem, h);
@@ -132,6 +131,8 @@ export interface WorkerSeparationRequest {
   stereoFile: string;
   ranges: StemRange[];
   model: Uint8Array;
+  /** Kind and stem names in output order; default HT-Demucs. */
+  manifest?: SeparationModel;
   backend?: 'webgpu' | 'wasm';
 }
 
@@ -142,10 +143,11 @@ const api = {
     onSegmentSaved?: (rangeId: number, segmentsDone: number) => void,
   ): Promise<{ backend: 'webgpu' | 'wasm'; elapsedMs: number; fallbackReason: string | null }> {
     const started = performance.now();
-    const store = await opfsIo(request.projectId, request.stereoFile);
+    const model = request.manifest ?? DEFAULT_SEPARATION_MODEL;
+    const store = await opfsIo(request.projectId, request.stereoFile, model.stems);
     const session = await createDemucsSession(request.model, request.backend);
     try {
-      await separateRanges(session, () => session.backend, request.ranges, store.io, { onProgress, onSegmentSaved });
+      await separateRanges(session, () => session.backend, request.ranges, store.io, { onProgress, onSegmentSaved }, undefined, model);
     } finally {
       store.close();
       await session.release();

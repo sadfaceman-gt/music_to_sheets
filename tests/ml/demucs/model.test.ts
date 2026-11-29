@@ -1,8 +1,21 @@
 // The HT-Demucs model loader with a fake fetch, Cache Storage and part store, on a small fake model.
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { DEMUCS_MODEL, DemucsModelError, isModelCached, loadDemucsModel, modelFromFile } from '../../../src/ml/demucs/model.ts';
-import type { LoadModelOptions, ModelDownloadProgress, ModelPartStore } from '../../../src/ml/demucs/model.ts';
+import {
+  DEMUCS_MODEL,
+  DemucsModelError,
+  customModelName,
+  deleteCustomModel,
+  isModelAvailable,
+  isModelCached,
+  loadDemucsModel,
+  loadModel,
+  loadModelFromFile,
+  modelFromFile,
+  readCustomModel,
+  storeCustomModel,
+} from '../../../src/ml/demucs/model.ts';
+import type { CustomModelStore, CustomModelWriter, LoadModelOptions, ModelDownloadProgress, ModelPartStore } from '../../../src/ml/demucs/model.ts';
 
 const MODEL = new Uint8Array(50_000).map((_, i) => (i * 7919 + 13) & 0xff);
 const SHA = createHash('sha256').update(MODEL).digest('hex');
@@ -149,7 +162,7 @@ describe('loadDemucsModel', () => {
     const p = loadDemucsModel(opts({ fetchFn, retries: 2 }));
     const e = await p.catch((x: unknown) => x);
     expect((e as DemucsModelError).code).toBe('blocked');
-    expect((e as Error).message).toContain(DEMUCS_MODEL.host);
+    expect((e as Error).message).toContain('huggingface.example'); // the model URL's host (M3b: any model)
     expect(calls.length).toBe(3);
   });
 
@@ -235,5 +248,101 @@ describe('modelFromFile', () => {
     expect(await codeOf(modelFromFile(new Blob([bad]), pin(cache)))).toBe('integrity');
     expect(await codeOf(modelFromFile(new Blob([MODEL.slice(0, 10)]), pin(cache)))).toBe('integrity');
     expect(cache.store.size).toBe(0);
+  });
+});
+
+describe('loadModel, isModelAvailable and loadModelFromFile (any model)', () => {
+  const model = { url: URL_, sha256: SHA, bytes: MODEL.length };
+
+  it('downloads and caches under the model URL and SHA-256', async () => {
+    const cache = new FakeCache();
+    const { fetchFn } = fakeFetch(serve());
+    expect(await isModelAvailable(model, { cacheStorage: cachesOf(cache) })).toBe(false);
+    expect(await loadModel(model, { fetchFn, backoffMs: 1, cacheStorage: cachesOf(cache), partStore: new FakeParts() })).toEqual(MODEL);
+    expect(cache.store.get(KEY)).toEqual(MODEL);
+    expect(await isModelAvailable(model, { cacheStorage: cachesOf(cache) })).toBe(true);
+  });
+
+  it('keeps two models apart: the same URL with another SHA-256 is not available', async () => {
+    const cache = new FakeCache();
+    await loadModelFromFile(model, new Blob([MODEL.slice()]), { cacheStorage: cachesOf(cache) });
+    expect(await isModelAvailable({ ...model, sha256: '0'.repeat(64) }, { cacheStorage: cachesOf(cache) })).toBe(false);
+  });
+
+  it("a model with no URL can't be downloaded ('missing')", async () => {
+    expect(await codeOf(loadModel({ ...model, url: null }))).toBe('missing');
+  });
+});
+
+class FakeCustomStore implements CustomModelStore {
+  files = new Map<string, Uint8Array>();
+  chunksWritten = 0;
+  async write(name: string): Promise<CustomModelWriter> {
+    const parts: Uint8Array[] = [];
+    return {
+      write: async (c: Uint8Array) => {
+        parts.push(c.slice());
+        this.chunksWritten++;
+      },
+      close: async () => {
+        this.files.set(name, new Uint8Array(await new Blob(parts as Uint8Array<ArrayBuffer>[]).arrayBuffer()));
+      },
+      abort: async () => undefined,
+    };
+  }
+  async read(name: string): Promise<Blob | null> {
+    const f = this.files.get(name);
+    return f ? new Blob([f.slice()]) : null;
+  }
+  async rename(from: string, to: string): Promise<void> {
+    const f = this.files.get(from);
+    if (!f) throw new Error('missing');
+    this.files.delete(from);
+    this.files.set(to, f);
+  }
+  async remove(name: string): Promise<void> {
+    this.files.delete(name);
+  }
+}
+
+describe('Custom models', () => {
+  const big = new Uint8Array(3 * 1024 * 1024 + 17).map((_, i) => (i * 31 + 7) & 0xff);
+  const bigSha = createHash('sha256').update(big).digest('hex');
+
+  it('storeCustomModel streams the file in, hashes it and names it by SHA-256', async () => {
+    const store = new FakeCustomStore();
+    expect(await storeCustomModel(new Blob([big.slice()]), { store })).toEqual({ sha256: bigSha, bytes: big.length });
+    expect([...store.files.keys()]).toEqual([customModelName(bigSha)]);
+    expect(store.chunksWritten).toBeGreaterThan(1); // written in chunks, not whole
+    expect(await readCustomModel(bigSha, big.length, { store })).toEqual(big);
+  });
+
+  it('readCustomModel gives null when missing, the wrong size or the wrong hash (deleting a damaged file)', async () => {
+    const store = new FakeCustomStore();
+    expect(await readCustomModel(SHA, MODEL.length, { store })).toBeNull();
+    await storeCustomModel(new Blob([MODEL.slice()]), { store });
+    expect(await readCustomModel(SHA, MODEL.length + 1, { store })).toBeNull();
+    const bad = MODEL.slice();
+    bad[5] = bad[5]! ^ 1;
+    store.files.set(customModelName(SHA), bad);
+    expect(await readCustomModel(SHA, MODEL.length, { store })).toBeNull();
+    expect(store.files.size).toBe(0);
+    expect(await readCustomModel(SHA, MODEL.length, { store: null })).toBeNull();
+  });
+
+  it('deleteCustomModel removes it; an aborted store leaves no file', async () => {
+    const store = new FakeCustomStore();
+    await storeCustomModel(new Blob([MODEL.slice()]), { store });
+    await deleteCustomModel(SHA, { store });
+    expect(store.files.size).toBe(0);
+    await deleteCustomModel(SHA, { store }); // not there: fine
+    const ctrl = new AbortController();
+    ctrl.abort();
+    expect(await codeOf(storeCustomModel(new Blob([MODEL.slice()]), { store, signal: ctrl.signal }))).toBe('aborted');
+    expect(store.files.size).toBe(0);
+  });
+
+  it("without OPFS, storing fails with 'missing'", async () => {
+    expect(await codeOf(storeCustomModel(new Blob([MODEL.slice()]), { store: null }))).toBe('missing');
   });
 });
