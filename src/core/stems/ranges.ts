@@ -15,6 +15,7 @@
 import { segmentPlan } from './segments.ts';
 import { BUILT_IN_MODELS, defaultRole, stemModelOf } from './models.ts';
 import type { StemModel } from './models.ts';
+import { FRAME_BYTES, WAV_HEADER_BYTES } from './files.ts';
 import { STEM_SAMPLE_RATE } from './types.ts';
 import type { MixerChannel, MixerChannelId, ProjectStems, StemRange, StemRole } from './types.ts';
 
@@ -43,10 +44,27 @@ export function emptyStems(model: StemModel = BUILT_IN_MODELS.htdemucs): Project
 }
 
 /**
+ * A stored record made whole (parseProject calls it after validation): every stem of `stems.model` has a role (its
+ * own, else defaultRole) and a mixer channel (its own, else full volume); 'original' always has a channel; roles and
+ * channels of stems the model doesn't have are dropped. Keys follow the model's stem order ('original' first in the
+ * mixer). Inputs are not mutated.
+ */
+export function normalizeStems(stems: ProjectStems): ProjectStems {
+  const own = <T>(rec: Record<string, T>, k: string): T | undefined => (Object.prototype.hasOwnProperty.call(rec, k) ? rec[k] : undefined);
+  const mixer: Record<MixerChannelId, MixerChannel> = { original: { ...(own(stems.mixer, 'original') ?? channel()) } };
+  const roles: Record<string, StemRole> = {};
+  for (const s of stems.model.manifest.stems) {
+    mixer[s] = { ...(own(stems.mixer, s) ?? channel()) };
+    roles[s] = own(stems.roles, s) ?? defaultRole(s);
+  }
+  return { ...stems, model: stemModelOf(stems.model), ranges: stems.ranges.map((r) => ({ ...r })), roles, mixer };
+}
+
+/**
  * Switching to another model (Design 7.3, decided 2026-11-28): every range is dropped (the caller deletes their
  * files after the user confirmed the warning), roles and mixer channels start fresh for the new model's stems
- * (the original's channel is kept). nextRangeId keeps counting so file names never repeat. Inputs are not mutated.
- * First version (contract): 10-core checks and tests it.
+ * (the original's channel is kept). nextRangeId keeps counting so file names never repeat; modelSha256 and backend
+ * go back to null (nothing separated yet). Inputs are not mutated.
  */
 export function switchModel(stems: ProjectStems, model: StemModel): { stems: ProjectStems; dropped: StemRange[] } {
   const fresh = emptyStems(model);
@@ -54,10 +72,14 @@ export function switchModel(stems: ProjectStems, model: StemModel): { stems: Pro
   return { stems: { ...fresh, nextRangeId: stems.nextRangeId }, dropped: stems.ranges.map((r) => ({ ...r })) };
 }
 
-/** Bytes the separated stems take in OPFS (WAVs of saved segments' ranges, all stems): what a switch frees. */
+/**
+ * Bytes the separated stems take in OPFS: what a switch frees. A started range (partial or done) has one WAV per stem
+ * of the model, written at the range's full length up front (files.ts); pending ranges have no files yet. The small
+ * tail files are left out.
+ */
 export function storedStemBytes(stems: ProjectStems): number {
   const n = stems.model.manifest.stems.length;
-  return stems.ranges.filter((r) => r.status !== 'pending').reduce((sum, r) => sum + n * (44 + 4 * r.lengthSamples), 0); // facts-ok: WAV header and frame bytes
+  return stems.ranges.filter((r) => r.status !== 'pending').reduce((sum, r) => sum + n * (WAV_HEADER_BYTES + FRAME_BYTES * r.lengthSamples), 0);
 }
 
 /** Seconds to samples at 44.1 kHz, rounded, inside [0, durationSamples]. */

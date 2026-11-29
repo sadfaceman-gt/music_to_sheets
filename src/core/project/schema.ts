@@ -6,9 +6,9 @@
  */
 import { z } from 'zod';
 import { emptyPlan } from '../plan/types.ts';
-import { emptyStems } from '../stems/ranges.ts';
+import { emptyStems, normalizeStems } from '../stems/ranges.ts';
 import { STEM_ROLES } from '../stems/types.ts';
-import { BUILT_IN_MODELS, MODEL_KINDS, stemModelOf } from '../stems/models.ts';
+import { BUILT_IN_MODELS, MAX_STEMS, MODEL_KINDS, STEM_NAME_PATTERN, stemModelOf } from '../stems/models.ts';
 import type { ModelKind } from '../stems/models.ts';
 import type { ProjectStems, StemRole } from '../stems/types.ts';
 import { ANALYSIS_VERSION, DEFAULT_TRACKER } from '../analysis/types.ts';
@@ -151,13 +151,17 @@ const roleSchema = z.enum(STEM_ROLES as unknown as [StemRole, ...StemRole[]]);
 const mixerChannelSchema = z.object({ mute: z.boolean(), solo: z.boolean(), volume: z.number().min(0).max(1) });
 
 /** The separated stems (Design 7, src/core/stems/types.ts). */
-const stemNameSchema = z.string().regex(/^[a-z][a-z0-9-]{0,23}$/);
+const stemNameSchema = z.string().regex(STEM_NAME_PATTERN);
 
 /** A model's manifest (src/core/stems/models.ts). */
 export const manifestSchema = z.object({
   name: z.string().min(1),
   kind: z.enum(MODEL_KINDS as unknown as [ModelKind, ...ModelKind[]]),
-  stems: z.array(stemNameSchema).min(1),
+  stems: z
+    .array(stemNameSchema)
+    .min(1)
+    .max(MAX_STEMS)
+    .refine((xs) => new Set(xs).size === xs.length && !xs.includes('original'), 'Stem names are unique and not "original".'),
   sampleRate: z.number().int().positive(),
   segmentSamples: z.number().int().positive(),
 });
@@ -343,7 +347,10 @@ export function migrateProjectV6(raw: Record<string, unknown>): Record<string, u
   return { ...raw, schemaVersion: 7, stems: { ...stems, model: stemModelOf(BUILT_IN_MODELS.htdemucs) } };
 }
 
-/** Validates a stored record, migrating older schema versions first. Throws a ZodError when invalid. */
+/**
+ * Validates a stored record, migrating older schema versions first, and makes its stems whole (normalizeStems: a role
+ * and a mixer channel for each of the model's stems). Throws a ZodError when invalid.
+ */
 export function parseProject(raw: unknown): Project {
   let r = raw as Record<string, unknown> | null;
   if (r && typeof r === 'object' && r.schemaVersion === 1) r = migrateProjectV1(r);
@@ -352,7 +359,8 @@ export function parseProject(raw: unknown): Project {
   if (r && typeof r === 'object' && r.schemaVersion === 4) r = migrateProjectV4(r);
   if (r && typeof r === 'object' && r.schemaVersion === 5) r = migrateProjectV5(r);
   if (r && typeof r === 'object' && r.schemaVersion === 6) r = migrateProjectV6(r);
-  return projectSchema.parse(r);
+  const project = projectSchema.parse(r);
+  return { ...project, stems: normalizeStems(project.stems) };
 }
 
 /** File extension (lower case) if the importer accepts it, else null. */
