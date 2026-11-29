@@ -227,6 +227,7 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
           stereoFile: sourceFileNames(p.source.sha256, p.source.ext).stereo,
           ranges: r.toRun,
           model: bytes,
+          manifest: { kind: runModel.manifest.kind, stems: [...runModel.manifest.stems] },
           ...(live.current.backend ? { backend: live.current.backend } : {}),
         },
         {

@@ -208,7 +208,13 @@ export const stems = {
       const dir = await root.getDirectoryHandle('stems', { create: true });
       const out: Record<string, number> = {};
       for await (const [name, h] of (dir as unknown as { entries(): AsyncIterable<[string, FileSystemFileHandle]> }).entries()) {
-        if (name.startsWith(`${id}-`)) out[name] = (await h.getFile()).size;
+        if (!name.startsWith(`${id}-`)) continue;
+        // A file deleted between the listing and here (the app deleting stems) is left out.
+        const size = await h.getFile().then(
+          (f) => f.size,
+          () => null,
+        );
+        if (size !== null) out[name] = size;
       }
       return out;
     }, projectId),

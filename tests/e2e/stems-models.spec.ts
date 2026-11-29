@@ -190,7 +190,8 @@ test.describe('Stems model switch on a short song', () => {
       .filter(([n]) => n.endsWith('.wav'))
       .reduce((n, [, b]) => n + b, 0);
     expect(wavBytes).toBeGreaterThan(0);
-    await page.getByTestId('model-choice-htdemucs').check();
+    // The radio stays on the current model until the switch is confirmed, so click (not check).
+    await page.getByTestId('model-choice-htdemucs').click();
     await expect(page.getByTestId('switch-dialog')).toBeVisible();
     const text = await page.getByTestId('switch-dialog-text').textContent();
     expect(text).toMatch(/^Switch to HT-Demucs\? This deletes the separated stems of HT-Demucs 6 \(Experimental\) \((\d+\.\d) MB\)\. Separating again takes (about|less than) .+\.$/);
@@ -201,7 +202,7 @@ test.describe('Stems model switch on a short song', () => {
     await expect(page.getByTestId('model-choice-htdemucs6')).toBeChecked();
     expect(await stems.files(page, projectId)).toEqual(before);
 
-    await page.getByTestId('model-choice-htdemucs').check();
+    await page.getByTestId('model-choice-htdemucs').click();
     await page.getByTestId('switch-confirm').click();
     await expect(page.getByTestId('switch-dialog')).toHaveCount(0);
     await expect.poll(async () => (await stems.model(page)).id).toBe('htdemucs');
@@ -223,7 +224,7 @@ test.describe('Stems model switch on a short song', () => {
     expect((await stems.model(page)).id).toBe('htdemucs');
     // Six stems: no output has six.
     await pickCustom(HT, { name: 'My HT', kind: 'demucs-spectrogram', stems: SIX });
-    await expect.poll(async () => (await stems.customProblems(page)).join(' '), { timeout: 120_000 }).toMatch(/6 stems/);
+    await expect.poll(async () => (await stems.customProblems(page)).join(' '), { timeout: 120_000 }).toMatch(/has 4 stems; the manifest lists 6/);
     await expect(page.getByTestId('custom-problems')).toBeVisible();
     expect((await stems.model(page)).id).toBe('htdemucs');
     // A manifest that isn't valid at all.
