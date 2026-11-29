@@ -1,16 +1,19 @@
-/** The Stems step's mixer (M3a cycle 9, Design 4): mute, solo, volume per channel, roles, play and a position bar. */
+/** The Stems step's mixer (M3a cycle 9, Design 4; any stem set since M3b cycle 10): mute, solo, volume per channel, roles, play and a position bar. */
 import { formatDuration } from '../analysis/format.ts';
+import { defaultRole } from '../core/stems/models.ts';
 import { STEM_ROLES } from '../core/stems/types.ts';
 import type { MixerChannel, MixerChannelId, StemKind, StemRole } from '../core/stems/types.ts';
 import { cssPercent } from '../plan/planText.ts';
-import { CHANNEL_IDS, piecesLength, songToFraction } from './mixer.ts';
+import { channelIds, piecesLength, songToFraction } from './mixer.ts';
 import type { PieceSec } from './mixer.ts';
-import { CHANNEL_NAMES, ROLE_NAMES } from './stemsText.ts';
+import { channelName, ROLE_NAMES } from './stemsText.ts';
 
 const button = 'rounded bg-slate-800 px-2 py-0.5 text-sm hover:bg-slate-700 disabled:opacity-40';
 const toggle = (on: boolean, color: string) => `rounded px-2 py-0.5 text-sm ${on ? color : 'bg-slate-800 hover:bg-slate-700'}`;
 
 interface Props {
+  /** The model's stems (manifest.stems); listed in displayOrder after the original. */
+  stems: readonly StemKind[];
   mixer: Record<MixerChannelId, MixerChannel>;
   roles: Record<StemKind, StemRole>;
   pieces: PieceSec[];
@@ -24,7 +27,7 @@ interface Props {
   onSeek: (fraction: number) => void;
 }
 
-export function MixerPanel({ mixer, roles, pieces, playing, position, onChannel, onRole, onPlay, onSeek }: Props) {
+export function MixerPanel({ stems, mixer, roles, pieces, playing, position, onChannel, onRole, onPlay, onSeek }: Props) {
   const total = piecesLength(pieces);
   const empty = pieces.length === 0;
   const frac = position === null ? 0 : songToFraction(pieces, position);
@@ -62,12 +65,12 @@ export function MixerPanel({ mixer, roles, pieces, playing, position, onChannel,
       </div>
       <table className="text-sm">
         <tbody>
-          {CHANNEL_IDS.map((id) => {
+          {channelIds(stems).map((id) => {
             const c = mixer[id] ?? { mute: false, solo: false, volume: 1 };
             const stem = id === 'original' ? null : id;
             return (
               <tr key={id} data-testid={`mixer-${id}`}>
-                <td className="w-20 pr-2">{CHANNEL_NAMES[id]}</td>
+                <td className="w-20 pr-2">{channelName(id)}</td>
                 <td className="pr-1">
                   <button type="button" data-testid={`mixer-${id}-mute`} aria-pressed={c.mute} className={toggle(c.mute, 'bg-rose-700')} onClick={() => onChannel(id, { mute: !c.mute })}>
                     M
@@ -82,7 +85,7 @@ export function MixerPanel({ mixer, roles, pieces, playing, position, onChannel,
                   <input
                     type="range"
                     data-testid={`mixer-${id}-volume`}
-                    aria-label={`${CHANNEL_NAMES[id]} volume`}
+                    aria-label={`${channelName(id)} volume`}
                     min={0}
                     max={1}
                     step={0.01}
@@ -94,9 +97,9 @@ export function MixerPanel({ mixer, roles, pieces, playing, position, onChannel,
                   {stem && (
                     <select
                       data-testid={`mixer-${stem}-role`}
-                      aria-label={`${CHANNEL_NAMES[stem]} role`}
+                      aria-label={`${channelName(stem)} role`}
                       className="rounded bg-slate-800 px-1 py-0.5"
-                      value={roles[stem]}
+                      value={roles[stem] ?? defaultRole(stem)}
                       onChange={(e) => onRole(stem, e.target.value as StemRole)}
                     >
                       {STEM_ROLES.map((r) => (

@@ -1,4 +1,5 @@
 import type { SeparationScope } from '../core/plan/types.ts';
+import type { StemModel } from '../core/stems/models.ts';
 import type { MixerChannelId, ProjectStems, SeparationProgress } from '../core/stems/types.ts';
 
 /** A separation run as the Stems step saw it (for Playwright). */
@@ -23,9 +24,18 @@ export interface MtsStemsHook {
   getScope(): SeparationScope | null;
   /** Forces the separation backend (e2e uses 'wasm'); null = automatic. */
   setBackend(backend: 'webgpu' | 'wasm' | null): void;
-  /** Serves the model from another URL (kept in sessionStorage for this tab); null = DEMUCS_MODEL.url. Re-checks the cache. */
-  setModelUrl(url: string | null): void;
+  /**
+   * Serves a built-in model from another URL (kept in sessionStorage for this tab, per model id, default 'htdemucs');
+   * null = the registry's URL. Re-checks the cache.
+   */
+  setModelUrl(url: string | null, id?: 'htdemucs' | 'htdemucs6'): void;
   getModelState(): string;
+  /** The project's model (stems.model). */
+  getModel(): StemModel;
+  /** The open switch warning (the model it would switch to and its text), or null. */
+  getSwitchDialog(): { model: StemModel; text: string } | null;
+  /** Problems the Custom picker's last check showed (empty when none). */
+  getCustomProblems(): string[];
   getRun(): StemsRunInfo;
   /** The mixer: gains actually applied (from the GainNodes once playing), playing, song position (seconds) or null. */
   getMixer(): { gains: Record<MixerChannelId, number>; playing: boolean; position: number | null };

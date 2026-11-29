@@ -1,7 +1,9 @@
 /**
- * The Stems step (M3a cycle 9, Design 4, 7): the plan's separation scope, the HT-Demucs model (cached, downloaded with
- * pause/resume/retry, or loaded from a file), separation of what isn't separated yet (progress, ETA, backend, cancel,
- * resume), and a mixer over the separated pieces with mute, solo, volume and a role per stem.
+ * The Stems step (M3a cycle 9, Design 4, 7; M3b cycle 10, Design 7.3): the plan's separation scope, the model switch
+ * (HT-Demucs, HT-Demucs 6 (Experimental) or Custom; switching warns and deletes the other model's stems), the model
+ * (cached, downloaded with pause/resume/retry, or loaded from a file), separation of what isn't separated yet
+ * (progress, ETA, backend, cancel, resume), and a mixer over the separated pieces with mute, solo, volume and a role
+ * per stem, for any number of stems.
  *
  * Saving: every change writes the latest project (one queue, so a later write never carries older stems). A finished
  * segment is written at once; mixer moves are debounced and flushed when the screen goes away (pendingSaves).
@@ -15,10 +17,12 @@ import { activeTracker } from '../core/project/schema.ts';
 import type { Analysis } from '../core/analysis/types.ts';
 import type { GameProfile } from '../core/profile/schema.ts';
 import type { SeparationScope } from '../core/plan/types.ts';
-import { reconcileRanges } from '../core/stems/ranges.ts';
+import { reconcileRanges, storedStemBytes, switchModel } from '../core/stems/ranges.ts';
+import { BUILT_IN_MODELS, stemModelOf } from '../core/stems/models.ts';
+import type { ModelId, StemModel } from '../core/stems/models.ts';
 import type { Reconciled, SampleSpan } from '../core/stems/ranges.ts';
+import { STEM_SAMPLE_RATE } from '../core/stems/types.ts';
 import type { MixerChannel, MixerChannelId, ProjectStems, SeparationProgress, StemKind, StemRange, StemRole } from '../core/stems/types.ts';
-import { DEMUCS_MODEL, loadDemucsModel } from '../ml/demucs/model.ts';
 import { startSeparation } from '../workers/separationClient.ts';
 import type { SeparationJob } from '../workers/separationClient.ts';
 import { separationText } from '../plan/planText.ts';
@@ -26,9 +30,13 @@ import { appliedGains, fractionToSong, MixerEngine, piecesInSeconds, playSchedul
 import type { PieceSec } from '../stems/mixer.ts';
 import { MixerPanel } from '../stems/MixerPanel.tsx';
 import { ModelPanel } from '../stems/ModelPanel.tsx';
-import { setModelUrlOverride, modelUrl } from '../stems/modelSource.ts';
+import { ModelSwitch, SwitchDialog } from '../stems/ModelSwitch.tsx';
+import { CustomModelPicker } from '../stems/CustomModelPicker.tsx';
+import { builtInOf, modelBytes } from '../stems/modelApi.ts';
+import { setModelUrlOverride } from '../stems/modelSource.ts';
+import { estimateSeconds, recordSpeed } from '../stems/speed.ts';
 import { scopeOf, scopeSamples, separated, wavFrames } from '../stems/scope.ts';
-import { backendText, etaText, segmentText, separatedText } from '../stems/stemsText.ts';
+import { backendText, etaText, segmentText, separatedText, switchWarningText } from '../stems/stemsText.ts';
 import type { StemsRunInfo } from '../stems/testHook.d.ts';
 import { useModel } from '../stems/useModel.ts';
 import { savesSettled, trackSave } from './pendingSaves.ts';
@@ -56,7 +64,7 @@ const idleRun = (): StemsRunInfo => ({ state: 'idle', started: [], saved: [], fi
 function tryReconcile(stems: ProjectStems, scope: SeparationScope | null, durationSamples: number): Reconciled | null {
   if (!scope || durationSamples <= 0) return null;
   try {
-    return reconcileRanges(stems, scope.ranges, DEMUCS_MODEL.sha256, durationSamples);
+    return reconcileRanges(stems, scope.ranges, stems.model.sha256, durationSamples);
   } catch (e) {
     console.warn('Could not work out the stem ranges', e);
     return null;
@@ -81,7 +89,10 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
   const [run, setRun] = useState<StemsRunInfo>(idleRun);
   const [playing, setPlaying] = useState(false);
   const [position, setPosition] = useState<number | null>(null);
-  const model = useModel();
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customProblems, setCustomProblems] = useState<string[]>([]);
+  const [switchTo, setSwitchTo] = useState<{ model: StemModel; text: string } | null>(null);
+  const model = useModel(project?.stems.model ?? BUILT_IN_MODELS.htdemucs);
 
   const scope = useMemo(() => (project ? scopeOf(project, analysis, profile) : null), [project, analysis, profile]);
   const spans = useMemo(() => (scope ? scopeSamples(scope, durationSamples) : []), [scope, durationSamples]);
@@ -89,7 +100,7 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
   const preview = useMemo(() => (stems ? tryReconcile(stems, scope, durationSamples) : null), [stems, scope, durationSamples]);
   const sep = useMemo(() => (stems ? trySeparated(stems, spans) : { pieces: [], seconds: 0 }), [stems, spans]);
 
-  const live = useRef({ project, scope, durationSamples, run, pieces: sep.pieces, playing, backend: null as 'webgpu' | 'wasm' | null, cursor: null as number | null });
+  const live = useRef({ project, scope, durationSamples, run, pieces: sep.pieces, playing, backend: null as 'webgpu' | 'wasm' | null, cursor: null as number | null, switchTo, customProblems });
   useLayoutEffect(() => {
     live.current.project = project;
     live.current.scope = scope;
@@ -97,6 +108,8 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
     live.current.run = run;
     live.current.pieces = sep.pieces;
     live.current.playing = playing;
+    live.current.switchTo = switchTo;
+    live.current.customProblems = customProblems;
   });
 
   // Saving: a queue of writes of the latest project.
@@ -133,6 +146,7 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
       new MixerEngine({
         loadOriginal: () => store.loadStereo(live.current.project!),
         loadStem: (rangeId: number, stem: StemKind) => readStemWav(live.current.project!.id, rangeId, stem),
+        stems: () => live.current.project?.stems.model.manifest.stems ?? [],
         rangeStart: (rangeId: number) => live.current.project?.stems.ranges.find((r) => r.id === rangeId)?.startSample ?? null,
       }),
   );
@@ -192,7 +206,7 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
     if (!p || !sc || job.current || live.current.run.state === 'running') return;
     setRunInfo(() => ({ ...idleRun(), state: 'running' }));
     try {
-      const r = reconcileRanges(p.stems, sc.ranges, DEMUCS_MODEL.sha256, live.current.durationSamples);
+      const r = reconcileRanges(p.stems, sc.ranges, p.stems.model.sha256, live.current.durationSamples);
       putStems(() => r.stems);
       persist();
       // Drop the old files only once the project no longer names them.
@@ -204,7 +218,9 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
         return;
       }
       setRunInfo((x) => ({ ...x, started: r.toRun.map((g) => ({ rangeId: g.id, segmentsDone: g.segmentsDone })) }));
-      const bytes = await loadDemucsModel({ url: modelUrl() });
+      const runModel = r.stems.model;
+      const runSamples = r.toRun.reduce((n, g) => n + (g.lengthSamples * (g.segmentsTotal - g.segmentsDone)) / Math.max(1, g.segmentsTotal), 0);
+      const bytes = await modelBytes(runModel);
       const j = startSeparation(
         {
           projectId: p.id,
@@ -228,6 +244,7 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
       job.current = j;
       const outcome = await j.promise;
       putStems((s) => ({ ...s, backend: outcome.backend }));
+      if (runSamples > 0) recordSpeed(runModel.sha256, outcome.backend, outcome.elapsedMs / 1000 / (runSamples / STEM_SAMPLE_RATE));
       persist();
       setRunInfo((x) => ({ ...x, state: 'done', backend: outcome.backend, fallback: outcome.fallbackReason }));
     } catch (e) {
@@ -238,6 +255,59 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
     }
   }, [persist, putStems, setRunInfo]);
   const cancel = useCallback(() => job.current?.cancel(), []);
+
+  // Model switch (Design 7.3). The switch is disabled while a run is going.
+  const stopPlayback = useRef<() => void>(() => {});
+  const applySwitch = useCallback(
+    async (to: StemModel) => {
+      const p = live.current.project;
+      if (!p || job.current) return;
+      stopPlayback.current();
+      const r = switchModel(p.stems, stemModelOf(to));
+      putStems(() => r.stems);
+      persist();
+      setSwitchTo(null);
+      setCustomOpen(false);
+      setRunInfo(() => idleRun());
+      engine.current.keepRanges(new Set());
+      // Drop the old files only once the project no longer names them.
+      await queue.current;
+      for (const d of r.dropped) await deleteRangeFiles(p.id, d.id).catch((e: unknown) => console.warn('Could not delete stem files', e));
+    },
+    [persist, putStems, setRunInfo],
+  );
+  const requestSwitch = useCallback(
+    (to: StemModel) => {
+      const p = live.current.project;
+      if (!p || job.current || live.current.run.state === 'running') return;
+      if (to.id === p.stems.model.id && to.sha256 === p.stems.model.sha256) {
+        setCustomOpen(false);
+        return;
+      }
+      if (!p.stems.ranges.some((r) => r.status !== 'pending')) {
+        void applySwitch(to);
+        return;
+      }
+      const from = p.stems.model;
+      const label = (m: StemModel) => builtInOf(m)?.label ?? m.manifest.name;
+      const backend = p.stems.backend ?? 'wasm';
+      const seconds = estimateSeconds(to, backend, live.current.scope?.totalSec ?? 0);
+      setSwitchTo({ model: to, text: switchWarningText(label(to), label(from), storedStemBytes(p.stems), seconds) });
+    },
+    [applySwitch],
+  );
+  const onPickModel = useCallback(
+    (id: ModelId) => {
+      const current = live.current.project?.stems.model.id;
+      if (id === 'custom') {
+        setCustomOpen(current !== 'custom');
+        return;
+      }
+      setCustomOpen(false);
+      if (id !== current) requestSwitch(BUILT_IN_MODELS[id]);
+    },
+    [requestSwitch],
+  );
 
   // Mixer playback.
   const pause = useCallback(() => {
@@ -275,6 +345,13 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
     if (live.current.playing) pause();
     else playFrom(live.current.cursor ?? live.current.pieces[0]?.start ?? 0);
   }, [pause, playFrom]);
+  useLayoutEffect(() => {
+    stopPlayback.current = () => {
+      if (live.current.playing) pause();
+      live.current.cursor = null;
+      setPosition(null);
+    };
+  }, [pause]);
   const onSeek = useCallback(
     (f: number) => {
       const t = fractionToSong(live.current.pieces, f);
@@ -341,11 +418,14 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
       setBackend: (b) => {
         live.current.backend = b;
       },
-      setModelUrl: (url) => {
-        setModelUrlOverride(url);
+      setModelUrl: (url, id) => {
+        setModelUrlOverride(url, id ?? 'htdemucs');
         model.recheck();
       },
       getModelState: () => model.state.kind,
+      getModel: () => live.current.project!.stems.model,
+      getSwitchDialog: () => live.current.switchTo,
+      getCustomProblems: () => live.current.customProblems,
       getRun: () => live.current.run,
       getMixer: () => ({
         gains: engine.current?.appliedGains() ?? appliedGains(live.current.project!.stems.mixer),
@@ -409,7 +489,25 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
             </p>
           </section>
 
-          <ModelPanel model={model} disabled={running} />
+          <ModelSwitch value={customOpen ? 'custom' : stems.model.id} disabled={running} onPick={onPickModel} />
+          {customOpen ? (
+            <div className="space-y-1">
+              <CustomModelPicker disabled={running} onAccept={requestSwitch} onProblems={setCustomProblems} />
+              <button type="button" data-testid="custom-close" className={button} onClick={() => setCustomOpen(false)}>
+                Back to {builtInOf(stems.model)?.label ?? stems.model.manifest.name}
+              </button>
+            </div>
+          ) : (
+            <>
+              <ModelPanel model={model} disabled={running} />
+              {stems.model.id === 'custom' && (
+                <button type="button" data-testid="custom-change" className={button} disabled={running} onClick={() => setCustomOpen(true)}>
+                  Use another custom model
+                </button>
+              )}
+            </>
+          )}
+          {switchTo && <SwitchDialog text={switchTo.text} onConfirm={() => void applySwitch(switchTo.model)} onCancel={() => setSwitchTo(null)} />}
 
           <section data-testid="stems-run" data-state={run.state} className="space-y-2 rounded border border-slate-700 bg-slate-900 p-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -460,6 +558,7 @@ export function StemsScreen({ store, projectId, profile, onNavigate, onAnalysed,
           </section>
 
           <MixerPanel
+            stems={stems.model.manifest.stems}
             mixer={stems.mixer}
             roles={stems.roles}
             pieces={sep.pieces}

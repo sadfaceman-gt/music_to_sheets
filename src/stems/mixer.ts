@@ -1,5 +1,5 @@
 /**
- * The Stems step's mixer (M3a cycle 9, Design 4, 7): the original and the four stems played together over the
+ * The Stems step's mixer (M3a cycle 9, Design 4, 7; any stem set since M3b cycle 10): the original and the model's stems played together over the
  * separated pieces of the scope (coveragePieces), through one AudioContext with a GainNode per channel.
  *
  * The pure part (appliedGains, the piece timeline, playSchedule) is unit-tested; MixerEngine is the Web Audio side.
@@ -8,18 +8,23 @@
  * the screen that loaded them).
  */
 import type { CoveragePiece } from '../core/stems/ranges.ts';
-import { STEM_KINDS, STEM_SAMPLE_RATE } from '../core/stems/types.ts';
+import { displayOrder } from '../core/stems/models.ts';
+import { STEM_SAMPLE_RATE } from '../core/stems/types.ts';
 import type { MixerChannel, MixerChannelId, StemKind } from '../core/stems/types.ts';
 
-export const CHANNEL_IDS: readonly MixerChannelId[] = ['original', ...STEM_KINDS];
+/** The mixer's channels for a model's stems: 'original', then the stems in displayOrder. */
+export function channelIds(stems: readonly StemKind[]): MixerChannelId[] {
+  return ['original', ...displayOrder(stems)];
+}
 
 /**
  * The gain each channel gets: mute wins; when any channel is soloed only the soloed ones sound; else the volume.
  */
 export function appliedGains(mixer: Readonly<Record<MixerChannelId, MixerChannel>>): Record<MixerChannelId, number> {
-  const anySolo = CHANNEL_IDS.some((id) => mixer[id]?.solo === true);
-  const out = {} as Record<MixerChannelId, number>;
-  for (const id of CHANNEL_IDS) {
+  const ids = Object.keys(mixer);
+  const anySolo = ids.some((id) => mixer[id]?.solo === true);
+  const out: Record<MixerChannelId, number> = {};
+  for (const id of ids) {
     const c = mixer[id] ?? { mute: false, solo: false, volume: 1 };
     out[id] = c.mute || (anySolo && !c.solo) ? 0 : c.volume;
   }
@@ -84,6 +89,8 @@ export interface MixerSources {
   loadOriginal(): Promise<Blob>;
   /** A range's stem WAV bytes, or null when the file is missing (that stem is then silent there). */
   loadStem(rangeId: number, stem: StemKind): Promise<ArrayBuffer | null>;
+  /** The stems of the project's model (manifest.stems), read when playback starts. */
+  stems(): readonly StemKind[];
   /** Where a range starts in the song, in samples (to find a piece's offset in the range's WAV). */
   rangeStart(rangeId: number): number | null;
 }
@@ -98,7 +105,7 @@ interface Scheduled {
 export class MixerEngine {
   private ctx: AudioContext | null = null;
   private gains = new Map<MixerChannelId, GainNode>();
-  private target: Record<MixerChannelId, number> = { original: 1, vocals: 1, drums: 1, bass: 1, other: 1 };
+  private target: Record<MixerChannelId, number> = {};
   private original: AudioBuffer | null = null;
   private stems = new Map<string, AudioBuffer | null>();
   private sources: AudioBufferSourceNode[] = [];
@@ -117,32 +124,34 @@ export class MixerEngine {
   ensureContext(): AudioContext {
     if (!this.ctx) {
       this.ctx = new AudioContext();
-      for (const id of CHANNEL_IDS) {
-        const g = this.ctx.createGain();
-        g.gain.value = this.target[id] ?? 1;
-        g.connect(this.ctx.destination);
-        this.gains.set(id, g);
-      }
+      this.gainNode('original');
     }
     if (this.ctx.state !== 'running') void this.ctx.resume();
     return this.ctx;
   }
 
+  /** A channel's GainNode, made on first use (any stem set). Needs the context. */
+  private gainNode(id: MixerChannelId): GainNode {
+    let g = this.gains.get(id);
+    if (!g) {
+      const ctx = this.ctx!;
+      g = ctx.createGain();
+      g.gain.value = this.target[id] ?? 1;
+      g.connect(ctx.destination);
+      this.gains.set(id, g);
+    }
+    return g;
+  }
+
   setGains(gains: Record<MixerChannelId, number>): void {
     this.target = { ...gains };
-    for (const id of CHANNEL_IDS) {
-      const g = this.gains.get(id);
-      if (g) g.gain.value = gains[id] ?? 1;
-    }
+    for (const [id, g] of this.gains) g.gain.value = gains[id] ?? 1;
   }
 
   /** The gains in force: read from the GainNodes once the context exists, else the ones that will be applied. */
   appliedGains(): Record<MixerChannelId, number> {
     const out = { ...this.target };
-    for (const id of CHANNEL_IDS) {
-      const g = this.gains.get(id);
-      if (g) out[id] = g.gain.value;
-    }
+    for (const [id, g] of this.gains) if (id in out) out[id] = g.gain.value;
     return out;
   }
 
@@ -167,10 +176,11 @@ export class MixerEngine {
     if (pieces.length === 0) return;
     const ctx = this.ensureContext();
     this.playing = true;
+    const stems = [...this.src.stems()];
     if (!this.original) this.original = await ctx.decodeAudioData(await (await this.src.loadOriginal()).arrayBuffer());
     // Decode the ranges this playback reaches (each once per engine).
     for (const rangeId of new Set(pieces.map((p) => p.rangeId))) {
-      for (const stem of STEM_KINDS) {
+      for (const stem of stems) {
         await this.stemBuffer(ctx, rangeId, stem);
         if (gen !== this.generation) return;
       }
@@ -186,14 +196,14 @@ export class MixerEngine {
         if (!buffer || offset >= buffer.duration) return null;
         const s = ctx.createBufferSource();
         s.buffer = buffer;
-        s.connect(this.gains.get(id)!);
+        s.connect(this.gainNode(id));
         s.start(at, Math.max(0, offset), dur);
         this.sources.push(s);
         return s;
       };
       last = play(this.original, 'original', p.start) ?? last;
       if (rangeStart !== null) {
-        for (const stem of STEM_KINDS) play(this.stems.get(`${p.rangeId}:${stem}`) ?? null, stem, p.start - rangeStart / STEM_SAMPLE_RATE);
+        for (const stem of stems) play(this.stems.get(`${p.rangeId}:${stem}`) ?? null, stem, p.start - rangeStart / STEM_SAMPLE_RATE);
       }
       schedule.push({ ctxStart: at, from: p.start, to: p.end });
       at += dur;
